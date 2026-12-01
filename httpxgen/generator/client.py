@@ -639,36 +639,12 @@ def _render_body_variant(body: Body, indent: str) -> list[str]:
             f'{indent}if body_arguments["json"] is None:\n',
             f'{indent}    body_arguments = {{"content": b"null"}}\n',
         ]
-    elif body.kind in {"form", "multipart"}:
+    elif body.kind == "form":
         lines = [
-            f"{indent}body_data = TypeAdapter({body.annotation}).dump_python(\n",
-            f'{indent}    body, mode="python", by_alias=True, exclude_none=True\n',
+            f'{indent}body_arguments["content"] = serialize_form_body(\n',
+            f"{indent}    body, {body.annotation}, {dict(body.form_encodings)!r}\n",
             f"{indent})\n",
         ]
-        if body.kind == "form":
-            lines = [
-                f'{indent}body_arguments["content"] = serialize_form_body(\n',
-                f"{indent}    body, {body.annotation}, {dict(body.form_encodings)!r}\n",
-                f"{indent})\n",
-            ]
-        else:
-            lines.extend(
-                [
-                    f"{indent}files = {{}}\n",
-                    f"{indent}form_data = dict(body_data)\n",
-                ]
-            )
-            for name in body.binary_fields:
-                literal = string_literal(name)
-                lines.extend(
-                    [
-                        f"{indent}if {literal} in form_data:\n",
-                        f"{indent}    files[{literal}] = form_data.pop({literal})\n",
-                    ]
-                )
-            lines.append(
-                f"{indent}body_arguments.update(data=form_data, files=files)\n"
-            )
     else:
         value = "binary_content(body)" if body.kind == "binary" else "body"
         lines = [f'{indent}body_arguments["content"] = {value}\n']
@@ -694,8 +670,6 @@ def _render_required_body(body: Body) -> list[str]:
             f"{_INDENT}    body, {body.annotation}, {dict(body.form_encodings)!r}\n",
             f"{_INDENT})\n",
         ]
-    if body.kind == "multipart":
-        return _render_multipart_body(body, _INDENT)
     return []
 
 
@@ -711,6 +685,25 @@ def _render_multipart_body(body: Body, indent: str) -> list[str]:
     lines = [
         f"{indent}files: list[tuple[str, FilePart]] = []\n",
     ]
+    required = [field for field in body.multipart_fields if field.required]
+    if not body.required and required:
+        lines.append(f"{indent}if any((\n")
+        lines.extend(
+            f"{indent}    {field.name} is not None,\n"
+            for field in body.multipart_fields
+        )
+        lines.append(f"{indent})):\n")
+        for field in required:
+            absent = f"not {field.name}" if field.is_array else f"{field.name} is None"
+            message = string_literal(
+                f"missing required multipart field {field.wire_name!r}"
+            )
+            lines.extend(
+                [
+                    f"{indent}    if {absent}:\n",
+                    f"{indent}        raise ValueError({message})\n",
+                ]
+            )
     for field in body.multipart_fields:
         field_indent = indent
         if not (body.required and field.required):
@@ -782,12 +775,12 @@ def _render_request_arguments(operation: Operation) -> list[str]:
     bodies = _operation_bodies(operation)
     if bodies:
         body = bodies[0]
-        if len(bodies) > 1 or not body.required or body.kind == "json":
+        if body.kind == "multipart":
+            arguments.append("files=files" if body.required else "files=files or None")
+        elif len(bodies) > 1 or not body.required or body.kind == "json":
             arguments.append("**body_arguments")
         elif body.kind == "form":
             arguments.append("content=form_data")
-        elif body.kind == "multipart":
-            arguments.append("files=files")
         else:
             value = "binary_content(body)" if body.kind == "binary" else "body"
             arguments.append(f"content={value}")

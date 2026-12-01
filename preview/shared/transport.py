@@ -6,6 +6,7 @@
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from email.message import Message
+from io import TextIOBase
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, runtime_checkable
 
@@ -83,6 +84,11 @@ type UploadInput = UploadFile | bytes | BinaryIO
 
 
 def upload_file_part(value: UploadInput, *, content_type: str | None = None) -> FilePart:
+    content = value.content if isinstance(value, UploadFile) else value
+    if not isinstance(content, bytes) and (
+        isinstance(content, TextIOBase) or not callable(getattr(content, "read", None))
+    ):
+        raise TypeError("multipart file content must be bytes or a binary file")
     if isinstance(value, UploadFile):
         return (value.filename, value.content, value.content_type or content_type,
                 value.headers or {})

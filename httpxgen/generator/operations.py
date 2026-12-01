@@ -411,11 +411,11 @@ def _read_bodies(
             if kind == "binary"
             else schema_type(schema, spec.components.schemas)
         )
-        shape = schema
-        if "$ref" in schema:
-            name = _reference_name(schema["$ref"], "schemas")
-            shape = spec.components.schemas.get(name, schema)
-        _, shape = split_all_of(shape)
+        shape = (
+            _form_shape(schema, spec.components.schemas)
+            if kind in {"form", "multipart"}
+            else {}
+        )
         form_encodings = ()
         if kind == "form":
             if not is_object(shape):
@@ -454,16 +454,10 @@ def _read_bodies(
                         "style/explode combination"
                     )
                 content_type = encoding.get("contentType")
-                shape_field = field_schema
-                if "$ref" in shape_field:
-                    shape_field = spec.components.schemas.get(
-                        _reference_name(shape_field["$ref"], "schemas"), shape_field
-                    )
-                item_schema = shape_field.get("items", {})
-                if "$ref" in item_schema:
-                    item_schema = spec.components.schemas.get(
-                        _reference_name(item_schema["$ref"], "schemas"), item_schema
-                    )
+                shape_field = _schema_shape(field_schema, spec.components.schemas)
+                item_schema = _schema_shape(
+                    shape_field.get("items", {}), spec.components.schemas
+                )
                 structured = is_object(shape_field) or (
                     shape_field.get("type") == "array" and is_object(item_schema)
                 )
@@ -481,10 +475,7 @@ def _read_bodies(
                         )
                     )
                     for nested in shape_field.get("properties", {}).values():
-                        if "$ref" in nested:
-                            nested = spec.components.schemas.get(
-                                _reference_name(nested["$ref"], "schemas"), nested
-                            )
+                        nested = _schema_shape(nested, spec.components.schemas)
                         invalid_shape |= (
                             is_object(nested) or nested.get("type") == "array"
                         )
@@ -529,21 +520,25 @@ def _read_bodies(
             raise GenerationError(
                 f"multipart encoding names unknown properties: {sorted(unknown)}"
             )
-        for name, field in shape.get("properties", {}).items():
-            is_array = field.get("type") == "array"
-            item = field.get("items", {}) if is_array else field
-            is_file = item.get("format") == "binary"
+        multipart_properties = (
+            shape.get("properties", {}) if kind == "multipart" else {}
+        )
+        for name, field in multipart_properties.items():
+            field_shape = _schema_shape(field, spec.components.schemas)
+            is_array = field_shape.get("type") == "array"
+            item = field_shape.get("items", {}) if is_array else field
+            item_shape = (
+                _schema_shape(item, spec.components.schemas)
+                if is_array
+                else field_shape
+            )
+            is_file = item_shape.get("format") == "binary"
             encoding = encodings.get(name, {})
             unsupported = set(encoding) - {"contentType"}
             if unsupported:
                 raise GenerationError(
                     f"multipart field {name!r} has unsupported encoding options: "
                     f"{sorted(unsupported)}"
-                )
-            item_shape = item
-            if "$ref" in item:
-                item_shape = spec.components.schemas.get(
-                    _reference_name(item["$ref"], "schemas"), item
                 )
             content_type = encoding.get("contentType")
             structured = is_object(item_shape)
@@ -600,6 +595,38 @@ def _read_bodies(
             )
         )
     return tuple(result)
+
+
+def _schema_shape(
+    schema: Mapping[str, Any], schemas: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    reference = schema.get("$ref")
+    return (
+        _resolve_component_chain(reference, "schemas", schemas) if reference else schema
+    )
+
+
+def _form_shape(
+    schema: Mapping[str, Any],
+    schemas: Mapping[str, Any],
+    seen: frozenset[str] = frozenset(),
+) -> Mapping[str, Any]:
+    if reference := schema.get("$ref"):
+        if reference in seen:
+            raise GenerationError(f"cyclic form schema reference: {reference}")
+        target = _resolve_component(reference, "schemas", schemas)
+        return _form_shape(target, schemas, seen | {reference})
+    if not (parts := schema.get("allOf")):
+        return schema
+    properties = {}
+    required = set()
+    for part in parts:
+        shape = _form_shape(part, schemas, seen)
+        properties.update(shape.get("properties", {}))
+        required.update(shape.get("required", ()))
+    properties.update(schema.get("properties", {}))
+    required.update(schema.get("required", ()))
+    return {"type": "object", "properties": properties, "required": required}
 
 
 def _read_responses(
@@ -870,6 +897,19 @@ def _resolve_component(
         return values[name]
     except KeyError as error:
         raise GenerationError(f"unresolved reference: {reference}") from error
+
+
+def _resolve_component_chain(
+    reference: str, section: str, values: Mapping[str, dict[str, Any]]
+) -> dict[str, Any]:
+    seen: set[str] = set()
+    while reference not in seen:
+        seen.add(reference)
+        target = _resolve_component(reference, section, values)
+        if "$ref" not in target:
+            return target
+        reference = target["$ref"]
+    raise GenerationError(f"cyclic {section} reference: {reference}")
 
 
 def _reference_name(reference: str, section: str) -> str:

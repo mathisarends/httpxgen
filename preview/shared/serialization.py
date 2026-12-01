@@ -91,8 +91,10 @@ def serialize_json_parameter(value: Any, annotation: Any) -> str:
 def serialize_form_body(
     value: Any, annotation: Any, encodings: Mapping[str, Mapping[str, Any]]
 ) -> bytes:
-    data = TypeAdapter(annotation).dump_python(
-        value, mode="json", by_alias=True, exclude_none=True
+    adapter = TypeAdapter(annotation)
+    validated = adapter.validate_python(_validation_input(value))
+    data = adapter.dump_python(
+        validated, mode="json", by_alias=True, exclude_none=True
     )
     if not isinstance(data, Mapping):
         raise ValueError("URL-encoded form body must be an object")
@@ -146,8 +148,9 @@ def _unset_null_fields(value: Any) -> dict[Any, Any]:
     fields: Mapping[Any, Any]
     unset: set[Any]
     if isinstance(value, BaseModel):
-        fields = {name: getattr(value, name) for name in type(value).model_fields}
-        unset = fields.keys() - value.model_fields_set
+        declared = {name: getattr(value, name) for name in type(value).model_fields}
+        unset = declared.keys() - value.model_fields_set
+        fields = {**(value.model_extra or {}), **declared}
     elif isinstance(value, Mapping):
         fields, unset = value, set()
     elif isinstance(value, (list, tuple)):

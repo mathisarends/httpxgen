@@ -149,6 +149,191 @@ def test_operation_id_cannot_shadow_client_members(tmp_path, name):
         pytest.fail("Expected a generation error")
 
 
+def test_optional_multipart_with_inherited_and_referenced_files(tmp_path):
+    def ref(name):
+        return {"$ref": f"#/components/schemas/{name}"}
+
+    blob = {"type": "string", "format": "binary"}
+    schemas = {
+        "Blob": blob,
+        "Alias": ref("Blob"),
+        "Uploads": {"type": "array", "items": ref("Alias")},
+        "Base": {
+            "type": "object",
+            "required": ["main-file"],
+            "properties": {"main-file": ref("Alias")},
+        },
+        "Upload": {
+            "allOf": [
+                ref("Base"),
+                {
+                    "type": "object",
+                    "properties": {
+                        "note": {"type": "string"},
+                        "copies": ref("Uploads"),
+                        "inline": blob,
+                    },
+                },
+            ]
+        },
+    }
+    paths = {
+        "/upload": {
+            "post": {
+                "operationId": "upload",
+                "requestBody": {
+                    "content": {
+                        "multipart/form-data": {
+                            "schema": ref("Upload"),
+                            "encoding": {
+                                "main-file": {"contentType": "application/x-upload"}
+                            },
+                        }
+                    }
+                },
+                "responses": {"200": {"content": {"application/octet-stream": {}}}},
+            }
+        }
+    }
+
+    def respond(_):
+        return httpx.Response(
+            200, content=b"reply", headers={"Content-Type": "application/octet-stream"}
+        )
+
+    with generated(tmp_path, paths, schemas) as package:
+        seen, result = invoke(package, lambda client: client.upload(), respond)
+        assert seen[0].content == b""
+        assert "content-type" not in seen[0].headers
+        assert result == b"reply"
+        for values in ({"note": "missing"}, {"main_file": "invalid"}):
+            with pytest.raises(package.RequestValidationError):
+                invoke(
+                    package,
+                    lambda client, values=values: client.upload(**values),
+                    lambda _: pytest.fail(
+                        "invalid multipart request reached transport"
+                    ),
+                )
+
+        async def stream(client):
+            async with client.stream_upload(
+                main_file=package.UploadFile(b"\xffmain", filename="main.bin"),
+                note="plain",
+                copies=[b"one", b"two"],
+                inline=b"inline",
+            ) as response:
+                return b"".join([chunk async for chunk in response.iter_bytes()])
+
+        seen, result = invoke(package, stream, respond)
+        request = seen[0]
+        msg = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: "
+            + request.headers["content-type"].encode()
+            + b"\r\n\r\n"
+            + request.content
+        )
+        parts = list(msg.iter_parts())
+        assert [part.get_content_disposition() for part in parts] == ["form-data"] * 5
+        assert [
+            part.get_param("name", header="content-disposition") for part in parts
+        ] == ["main-file", "note", "copies", "copies", "inline"]
+        assert [part.get_filename() for part in parts] == [
+            "main.bin",
+            None,
+            "upload",
+            "upload",
+            "upload",
+        ]
+        assert parts[0].get_content_type() == "application/x-upload"
+        assert [part.get_payload(decode=True) for part in parts] == [
+            b"\xffmain",
+            b"plain",
+            b"one",
+            b"two",
+            b"inline",
+        ]
+        assert result == b"reply"
+
+
+def test_form_validates_mappings_and_mutated_models_before_transport(tmp_path):
+    schema = {
+        "type": "object",
+        "required": ["item-id"],
+        "properties": {"item-id": {"type": "integer"}},
+    }
+    paths = {
+        "/submit": {
+            "post": {
+                "operationId": "submit",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/x-www-form-urlencoded": {
+                            "schema": {"$ref": "#/components/schemas/Form"}
+                        },
+                    },
+                },
+                "responses": {"204": {}},
+            }
+        }
+    }
+    with generated(tmp_path, paths, {"Form": schema}) as package:
+        mutated = package.Form.model_validate({"item-id": 42})
+        mutated.item_id = "wrong"
+        for body in ({}, mutated):
+            with pytest.raises(package.RequestValidationError):
+                invoke(
+                    package,
+                    lambda client, body=body: client.submit(body),
+                    lambda _: pytest.fail("invalid form reached transport"),
+                )
+        seen, _ = invoke(package, lambda client: client.submit({"item-id": "42"}))
+        assert seen[0].content == b"item-id=42"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_json_omission_in_nested_typed_extras(tmp_path, partial):
+    ref = {"$ref": "#/components/schemas/Value"}
+    schemas = {
+        "Value": {
+            "type": "object",
+            "properties": {
+                "note": {"type": "string"},
+                "nullable": {"type": ["string", "null"]},
+                "keep": {"type": "integer", "default": 5},
+            },
+        },
+        "Bag": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "items": ref},
+        },
+    }
+    media = "application/merge-patch+json" if partial else "application/json"
+    paths = {
+        "/send": {
+            "post": {
+                "operationId": "send",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        media: {"schema": {"$ref": "#/components/schemas/Bag"}}
+                    },
+                },
+                "responses": {"204": {}},
+            }
+        }
+    }
+    with generated(tmp_path, paths, schemas) as package:
+        seen, _ = invoke(
+            package, lambda client: client.send({"entry": [{}, {"nullable": None}]})
+        )
+        defaults = {} if partial else {"keep": 5}
+        assert json.loads(seen[0].content) == {
+            "entry": [defaults, {**defaults, "nullable": None}]
+        }
+
+
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
 @pytest.mark.parametrize("workspace", [False, True])
 def test_043_nested_byte_fields_round_trip_as_base64(tmp_path, version, workspace):

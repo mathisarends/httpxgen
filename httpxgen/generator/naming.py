@@ -58,6 +58,7 @@ _OPERATION_LOCALS = {
     "set",
     "object",
     "isinstance",
+    "any",
     "path",
     "params",
     "query",
