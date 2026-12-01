@@ -21,7 +21,9 @@ from httpxgen.generator.operations import (
     stream_result_name,
 )
 from httpxgen.generator.schema import (
+    EXCLUDED_PROPERTIES,
     is_object,
+    object_additional_properties,
     ordered_schemas,
     recursive_schema_names,
     schema_type,
@@ -64,6 +66,7 @@ def render_models(
     defined: Collection[str] | None = None,
     external: Sequence[tuple[str, Sequence[str]]] = (),
     transport_module: str = "transport",
+    errors_module: str = "errors",
     support_types: bool = True,
     response_operations: Sequence[Operation] | None = None,
     reexports: Collection[str] = (),
@@ -130,6 +133,12 @@ def render_models(
             for response in operation.responses
             if response.result_annotation is not None
         ),
+        *(
+            _render_api_error(response)
+            for operation in response_operations
+            for response in operation.responses
+            if response.error_annotation is not None
+        ),
     ]
     body = "\n\n\n".join(block for block in blocks if block)
     if not body:
@@ -146,7 +155,7 @@ def render_models(
     if "ByteValue" in body or "ByteValue" in operation_annotations:
         body = f"{_BYTE_VALUE}\n\n\n{body}"
     imports = _render_model_imports(
-        body, external, transport_module, support_types, reexports
+        body, external, transport_module, errors_module, support_types, reexports
     )
     return render_template(
         TemplateName.MODELS, imports=imports, body=body, support_types=support_types
@@ -210,6 +219,34 @@ def _render_response_model(response: Response) -> str:
     return block
 
 
+def _render_api_error(response: Response) -> str:
+    detail = response.result_annotation or response.annotation
+    exact = isinstance(response.status, int)
+    status_type = f"Literal[{response.status}]" if exact else "int"
+    lines = [f"class {response.error_annotation}(ApiError):"]
+    if exact:
+        lines.append(f"    status_code: {status_type}")
+    lines.extend(
+        [
+            f"    detail: {detail}",
+            "",
+            "    def __init__(",
+            "        self,",
+            f"        status_code: {status_type},",
+            "        raw_body: str,",
+            f"        detail: {detail},",
+            "        response: HttpResponse | None = None,",
+            "    ) -> None:",
+            "        super().__init__(status_code, raw_body, detail, response)",
+            "",
+            "    @property",
+            f"    def parsed_body(self) -> {detail}:",
+            "        return self.detail",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _render_query_field(parameter: Parameter) -> str:
     has_default = not parameter.required and parameter.default is not NO_DEFAULT
     default_source = (
@@ -234,6 +271,7 @@ def _render_model_imports(
     body: str,
     external: Sequence[tuple[str, Sequence[str]]] = (),
     transport_module: str = "transport",
+    errors_module: str = "errors",
     support_types: bool = True,
     reexports: Collection[str] = (),
 ) -> str:
@@ -242,7 +280,9 @@ def _render_model_imports(
         lines.append("from base64 import b64decode, b64encode")
     if "json." in body:
         lines.append("import json")
-    datetime_names = used_names(body, ("date", "datetime"))
+    if "_Mapping" in body:
+        lines.append("from collections.abc import Mapping as _Mapping")
+    datetime_names = used_names(body, ("_date", "_datetime"))
     typing_names = used_names(body, ("Annotated", "Any", "ClassVar", "Literal", "Self"))
     pydantic_names = used_names(
         body,
@@ -258,7 +298,8 @@ def _render_model_imports(
         ),
     )
     if datetime_names:
-        lines.append(f"from datetime import {', '.join(datetime_names)}")
+        names = ", ".join(f"{name[1:]} as {name}" for name in datetime_names)
+        lines.append(f"from datetime import {names}")
     if support_types or "StrEnum" in body:
         lines.append("from enum import StrEnum")
     if typing_names:
@@ -277,6 +318,10 @@ def _render_model_imports(
         if used:
             lines.extend(["", *_render_import(f"from {module} import", used)])
     transport_names = ["HttpResponse as HttpResponse"] if support_types else []
+    if "(ApiError):" in body:
+        lines.extend(["", f"from {errors_module} import ApiError"])
+        if not support_types:
+            transport_names.append("HttpResponse")
     if "BinaryStream" in body:
         transport_names.append("BinaryStream")
     if transport_names:
@@ -482,7 +527,8 @@ def _render_component(
 
     base = ", ".join(bases) if bases else "BaseModel"
     properties = own_schema.get("properties", {})
-    required = set(own_schema.get("required", []))
+    excluded = set(own_schema.get(EXCLUDED_PROPERTIES, ()))
+    required = set(own_schema.get("required", [])) - excluded
     field_names = [field_identifier(item) for item in properties]
     if len(field_names) != len(set(field_names)):
         raise GenerationError(f"{name}: property names collide in Python")
@@ -498,37 +544,83 @@ def _render_component(
         )
         for wire_name, field_schema in properties.items()
     ]
-    additional = own_schema.get("additionalProperties")
+    try:
+        additional = object_additional_properties(schema, schemas)
+    except GenerationError as error:
+        raise GenerationError(f"{name}: {error}") from error
     if isinstance(additional, Mapping):
         annotation = _forward_annotation(
             f"dict[str, {schema_type(additional, schemas)}]", forward_names
         )
         fields.append(f"__pydantic_extra__: {annotation} = Field(init=False)")
-    if required_keys := sorted(required - properties.keys()):
+    if excluded:
+        excluded |= {field_identifier(key) for key in excluded}
         fields.append(
-            '@model_validator(mode="after")\n'
-            f"    def _httpxgen_required_{component_class_name}(self) -> Self:\n"
-            "        present = set(self.model_extra or {})\n"
-            "        present.update(\n"
-            "            self.__class__.model_fields[key].alias or key\n"
-            "            for key in self.model_fields_set\n"
-            "            if key in self.__class__.model_fields\n"
-            "        )\n"
-            f"        missing = set({required_keys!r}) - present\n"
-            "        if missing:\n"
-            '            raise ValueError("missing required keys: "\n'
-            "                             + str(sorted(missing)))\n"
-            "        return self"
+            '@model_validator(mode="before")\n'
+            "    @classmethod\n"
+            f"    def _httpxgen_exclude_{component_class_name}(\n"
+            "        cls, value: Any\n"
+            "    ) -> Any:\n"
+            "        if isinstance(value, _Mapping):\n"
+            f"            excluded = {tuple(sorted(excluded))!r}\n"
+            "            return {key: item for key, item in value.items() "
+            "if key not in excluded}\n"
+            "        return value"
+        )
+    required_keys = sorted(required - properties.keys())
+    if required_keys or "minProperties" in own_schema or "maxProperties" in own_schema:
+        fields.append(
+            _render_object_constraints(component_class_name, own_schema, required_keys)
         )
     return render_template(
         TemplateName.MODEL,
         name=component_class_name,
         base=base,
-        extra_mode=(
-            "forbid" if own_schema.get("additionalProperties") is False else "allow"
-        ),
+        extra_mode=("forbid" if additional is False else "allow"),
         fields=fields,
     ).rstrip("\n")
+
+
+def _render_object_constraints(
+    name: str, schema: Mapping[str, Any], required: list[str]
+) -> str:
+    lines = [
+        '@model_validator(mode="after")',
+        f"    def _httpxgen_object_{name}(self) -> Self:",
+        "        present = set(self.model_extra or {})",
+        "        present.update(",
+        "            field.alias or key",
+        "            for key, field in type(self).model_fields.items()",
+        "            if key in self.model_fields_set",
+        "        )",
+    ]
+    if required:
+        lines.extend(
+            [
+                f"        missing = set({required!r}) - present",
+                "        if missing:",
+                '            raise ValueError("missing required keys: " '
+                "+ str(sorted(missing)))",
+            ]
+        )
+    for keyword, comparison, label in (
+        ("minProperties", "<", "at least"),
+        ("maxProperties", ">", "at most"),
+    ):
+        if keyword in schema:
+            bound = schema[keyword]
+            if type(bound) is not int or bound < 0:
+                raise GenerationError(
+                    f"{name}: {keyword} must be a nonnegative integer"
+                )
+            lines.extend(
+                [
+                    f"        if len(present) {comparison} {bound}:",
+                    "            raise ValueError("
+                    f'"expected {label} {bound} object properties")',
+                ]
+            )
+    return "\n".join([*lines, "        return self"])
 
 
 def _render_field(

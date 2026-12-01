@@ -14,7 +14,7 @@ from httpxgen.generator.normalize import normalize_inline_schemas
 from httpxgen.generator.operations import (
     read_operations,
     read_security_schemes,
-    response_model_names,
+    response_type_names,
 )
 from httpxgen.generator.package import (
     render_client_package_init,
@@ -65,7 +65,10 @@ def generate_client(
         {
             "client.py": render_client(operations, schemas, client_name, layout),
             "models.py": render_models(
-                schemas, operations, transport_module=layout.transport
+                schemas,
+                operations,
+                transport_module=layout.transport,
+                errors_module=layout.errors,
             ),
             "errors.py": render_template(
                 TemplateName.ERRORS, transport_module=layout.transport
@@ -124,16 +127,18 @@ def generate_workspace(
     shared_responses = tuple(
         operation for route, operation in operations.items() if route_counts[route] > 1
     )
-    shared_result_names = {
+    shared_response_names = {
         name
         for operation in shared_responses
-        for name in response_model_names(operation)
+        for name in response_type_names(operation)
     }
     owners = _schema_owners(spec, tags)
     shared_schemas = {
         name: schema for name, schema in schemas.items() if owners[name] is None
     }
-    shared_names = frozenset(exported_model_names(shared_schemas)) | shared_result_names
+    shared_names = (
+        frozenset(exported_model_names(shared_schemas)) | shared_response_names
+    )
     shared_module = f"{package_name}.{_SHARED}"
 
     files = {
@@ -153,6 +158,7 @@ def generate_workspace(
             defined=shared_schemas,
             response_operations=shared_responses,
             transport_module=f"{shared_module}.transport",
+            errors_module=f"{shared_module}.errors",
         ),
         f"{_SHARED}/__init__.py": render_template(TemplateName.SHARED_INIT),
     }
@@ -175,7 +181,7 @@ def generate_workspace(
                 *(
                     name
                     for operation in operations
-                    for name in response_model_names(operation)
+                    for name in response_type_names(operation)
                 ),
             ]
         )
@@ -188,17 +194,18 @@ def generate_workspace(
             defined=defined,
             external=[(f"{shared_module}.models", sorted(shared_names))],
             transport_module=layout.transport,
+            errors_module=f"{shared_module}.errors",
             support_types=False,
             response_operations=[
                 operation
                 for operation in operations
                 if route_counts[operation.method, operation.path] == 1
             ],
-            reexports=shared_result_names.intersection(models),
+            reexports=shared_response_names.intersection(models),
         )
         files[f"{module}/__init__.py"] = render_client_package_init(client_name, models)
         clients.append((module, client_name))
-        exports[module] = [name for name in models if name not in shared_result_names]
+        exports[module] = [name for name in models if name not in shared_response_names]
     files["__init__.py"] = render_workspace_init(clients, exports, sorted(shared_names))
     return _finish(files)
 
