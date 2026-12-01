@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from httpxgen.generator.errors import GenerationError
@@ -89,18 +89,62 @@ def _schema_type(
 def split_all_of(
     schema: Mapping[str, Any],
 ) -> tuple[list[str], Mapping[str, Any]]:
-    if not (all_of := schema.get("allOf")):
+    if not schema.get("allOf"):
         return [], schema
-    bases = [schema_type(item) for item in all_of if "$ref" in item]
+    bases: list[str] = []
     merged: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
-    for item in [schema, *(item for item in all_of if "$ref" not in item)]:
+    for item in _all_of_members(schema):
+        if item is not schema and "$ref" in item:
+            bases.append(schema_type(item))
         merged["properties"].update(item.get("properties", {}))
         merged["required"].extend(item.get("required", []))
-        if item.get("additionalProperties") is False:
-            merged["additionalProperties"] = False
-        elif isinstance(item.get("additionalProperties"), Mapping):
-            merged["additionalProperties"] = item["additionalProperties"]
-    return bases, merged
+        policy = _merge_additional_properties(
+            merged.get("additionalProperties", True),
+            item.get("additionalProperties", True),
+        )
+        if policy is not True:
+            merged["additionalProperties"] = policy
+        for keyword, tighter in (("minProperties", max), ("maxProperties", min)):
+            if keyword in item:
+                merged[keyword] = tighter(
+                    merged.get(keyword, item[keyword]), item[keyword]
+                )
+    return list(dict.fromkeys(bases)), merged
+
+
+def _all_of_members(schema: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    yield schema
+    for item in schema.get("allOf", ()):
+        yield from _all_of_members(item)
+
+
+def object_additional_properties(
+    schema: Mapping[str, Any], schemas: Mapping[str, Any]
+) -> Any:
+    result: Any = True
+    seen: set[str] = set()
+    pending = [schema]
+    while pending:
+        for part in _all_of_members(pending.pop()):
+            result = _merge_additional_properties(
+                result, part.get("additionalProperties", True)
+            )
+            if (reference := part.get("$ref")) and reference not in seen:
+                seen.add(reference)
+                name = (
+                    reference.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
+                )
+                if name in schemas:
+                    pending.append(schemas[name])
+    return result
+
+
+def _merge_additional_properties(left: Any, right: Any) -> Any:
+    if left is False or right is False:
+        return False
+    if isinstance(left, Mapping) and isinstance(right, Mapping) and left != right:
+        raise GenerationError("allOf intersects different additionalProperties schemas")
+    return right if isinstance(right, Mapping) else left
 
 
 def ordered_schemas(schemas: Mapping[str, Any]) -> list[str]:
@@ -145,7 +189,19 @@ def recursive_schema_names(schemas: Mapping[str, Any]) -> set[str]:
 
 
 def is_object(schema: Mapping[str, Any]) -> bool:
-    return schema.get("type") == "object" or "properties" in schema
+    return schema.get("type") == "object" or (
+        schema.get("type") is None
+        and any(
+            key in schema
+            for key in (
+                "properties",
+                "required",
+                "additionalProperties",
+                "minProperties",
+                "maxProperties",
+            )
+        )
+    )
 
 
 def allows_none(schema: Mapping[str, Any]) -> bool:
@@ -178,7 +234,7 @@ def _plain_type(
 ) -> str:
     if raw_type == "array":
         return f"list[{schema_type(schema.get('items', {}), schemas)}]"
-    if raw_type == "object" or "properties" in schema:
+    if raw_type == "object" or is_object(schema):
         additional = schema.get("additionalProperties")
         value_type = (
             schema_type(additional, schemas)

@@ -22,6 +22,7 @@ from httpxgen.generator.operations import (
 )
 from httpxgen.generator.schema import (
     is_object,
+    object_additional_properties,
     ordered_schemas,
     recursive_schema_names,
     schema_type,
@@ -498,37 +499,69 @@ def _render_component(
         )
         for wire_name, field_schema in properties.items()
     ]
-    additional = own_schema.get("additionalProperties")
+    try:
+        additional = object_additional_properties(schema, schemas)
+    except GenerationError as error:
+        raise GenerationError(f"{name}: {error}") from error
     if isinstance(additional, Mapping):
         annotation = _forward_annotation(
             f"dict[str, {schema_type(additional, schemas)}]", forward_names
         )
         fields.append(f"__pydantic_extra__: {annotation} = Field(init=False)")
-    if required_keys := sorted(required - properties.keys()):
+    required_keys = sorted(required - properties.keys())
+    if required_keys or "minProperties" in own_schema or "maxProperties" in own_schema:
         fields.append(
-            '@model_validator(mode="after")\n'
-            f"    def _httpxgen_required_{component_class_name}(self) -> Self:\n"
-            "        present = set(self.model_extra or {})\n"
-            "        present.update(\n"
-            "            self.__class__.model_fields[key].alias or key\n"
-            "            for key in self.model_fields_set\n"
-            "            if key in self.__class__.model_fields\n"
-            "        )\n"
-            f"        missing = set({required_keys!r}) - present\n"
-            "        if missing:\n"
-            '            raise ValueError("missing required keys: "\n'
-            "                             + str(sorted(missing)))\n"
-            "        return self"
+            _render_object_constraints(component_class_name, own_schema, required_keys)
         )
     return render_template(
         TemplateName.MODEL,
         name=component_class_name,
         base=base,
-        extra_mode=(
-            "forbid" if own_schema.get("additionalProperties") is False else "allow"
-        ),
+        extra_mode=("forbid" if additional is False else "allow"),
         fields=fields,
     ).rstrip("\n")
+
+
+def _render_object_constraints(
+    name: str, schema: Mapping[str, Any], required: list[str]
+) -> str:
+    lines = [
+        '@model_validator(mode="after")',
+        f"    def _httpxgen_object_{name}(self) -> Self:",
+        "        present = set(self.model_extra or {})",
+        "        present.update(",
+        "            field.alias or key",
+        "            for key, field in type(self).model_fields.items()",
+        "            if key in self.model_fields_set",
+        "        )",
+    ]
+    if required:
+        lines.extend(
+            [
+                f"        missing = set({required!r}) - present",
+                "        if missing:",
+                '            raise ValueError("missing required keys: " '
+                "+ str(sorted(missing)))",
+            ]
+        )
+    for keyword, comparison, label in (
+        ("minProperties", "<", "at least"),
+        ("maxProperties", ">", "at most"),
+    ):
+        if keyword in schema:
+            bound = schema[keyword]
+            if type(bound) is not int or bound < 0:
+                raise GenerationError(
+                    f"{name}: {keyword} must be a nonnegative integer"
+                )
+            lines.extend(
+                [
+                    f"        if len(present) {comparison} {bound}:",
+                    "            raise ValueError("
+                    f'"expected {label} {bound} object properties")',
+                ]
+            )
+    return "\n".join([*lines, "        return self"])
 
 
 def _render_field(

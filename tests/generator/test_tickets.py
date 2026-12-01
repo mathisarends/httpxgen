@@ -702,6 +702,112 @@ def test_transport_annotations_resolve_with_overlapping_schema_names(
         }
 
 
+@pytest.mark.parametrize("representation", ["inline", "component", "typed-map"])
+@pytest.mark.parametrize("example", ["all-of", "closed", "required-extra", "size"])
+def test_object_constraints_on_requests_and_responses(
+    tmp_path, representation, example
+):
+    ref = {"$ref": "#/components/schemas/Base"}
+    base = {
+        "type": "object",
+        "required": ["id"],
+        "properties": {"id": {"type": "integer"}},
+    }
+    cases = {
+        "all-of": (
+            {
+                "allOf": [
+                    ref,
+                    {"type": "object", "properties": {"label": {"type": "string"}}},
+                ]
+            },
+            {"id": 4, "label": "ok"},
+            [7, {}, {"id": "bad"}],
+        ),
+        "closed": ({"type": "object", "additionalProperties": False}, {}, [{"x": 1}]),
+        "required-extra": (
+            {
+                "type": "object",
+                "required": ["must"],
+                "additionalProperties": {"type": "integer"},
+            },
+            {"must": 7},
+            [{}, {"must": "bad"}],
+        ),
+        "size": (
+            {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 2,
+                "properties": {
+                    "item-id": {"type": "integer"},
+                    "optional": {"type": "integer"},
+                },
+            },
+            {"item-id": 3, "extra": 4},
+            [{}, {"item-id": 3, "extra": 4, "one-more": 5}],
+        ),
+    }
+    shape, valid, invalid = cases[example]
+    schemas = {"Base": base} if example == "all-of" else {}
+    if representation == "component":
+        schemas["Payload"] = shape
+        shape = {"$ref": "#/components/schemas/Payload"}
+    elif representation == "typed-map":
+        shape = {"type": "object", "additionalProperties": shape}
+        valid = {"entry": valid}
+        invalid = [{"entry": item} for item in invalid]
+    media = {"application/json": {"schema": shape}}
+    paths = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "requestBody": {"required": True, "content": media},
+                "responses": {"200": {"content": media}},
+            }
+        }
+    }
+    with generated(tmp_path, paths, schemas) as package:
+        seen, _ = invoke(
+            package,
+            lambda client: client.run(valid),
+            lambda _: httpx.Response(200, json=valid),
+        )
+        assert json.loads(seen[0].content) == valid
+        for value in invalid:
+            with pytest.raises(package.RequestValidationError):
+                invoke(
+                    package,
+                    lambda client, value=value: client.run(value),
+                    lambda _: pytest.fail("invalid object reached transport"),
+                )
+            with pytest.raises(package.ResponseValidationError):
+                invoke(
+                    package,
+                    lambda client: client.run(valid),
+                    lambda _, value=value: httpx.Response(200, json=value),
+                )
+
+
+def test_all_of_preserves_closed_base_and_inline_size_constraints(tmp_path):
+    base = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"id": {"type": "integer"}},
+    }
+    derived = {
+        "allOf": [
+            {"$ref": "#/components/schemas/Base"},
+            {"type": "object", "minProperties": 1},
+        ]
+    }
+    with generated(tmp_path, {}, {"Base": base, "Derived": derived}) as package:
+        assert package.Derived.model_validate({"id": 1}).id == 1
+        for value in ({}, {"id": 1, "unexpected": True}):
+            with pytest.raises(ValueError):
+                package.Derived.model_validate(value)
+
+
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
 @pytest.mark.parametrize("workspace", [False, True])
 def test_043_nested_byte_fields_round_trip_as_base64(tmp_path, version, workspace):

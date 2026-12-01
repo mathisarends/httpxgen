@@ -4,6 +4,7 @@ from typing import Any
 from httpxgen.generator.errors import GenerationError
 from httpxgen.generator.naming import class_name
 from httpxgen.generator.operations import resolve_path_item
+from httpxgen.generator.schema import is_object
 from httpxgen.openapi import HttpMethod, OpenAPISpec
 from httpxgen.references import (
     REFERENCE_KINDS,
@@ -79,10 +80,19 @@ def normalize_inline_schemas(spec: OpenAPISpec) -> OpenAPISpec:
             schema["additionalProperties"] = process(
                 schema["additionalProperties"],
                 f"{suggested}AdditionalProperty",
-                lift_root=False,
+                lift_root=True,
             )
-        is_object = bool(schema.get("properties"))
-        if lift_root and is_object and "$ref" not in schema:
+        needs_model = (
+            bool(
+                schema.get("allOf")
+                or schema.get("properties")
+                or schema.get("required")
+            )
+            or schema.get("additionalProperties") is False
+            or "minProperties" in schema
+            or "maxProperties" in schema
+        )
+        if lift_root and needs_model and "$ref" not in schema:
             name = unique_name(suggested, schema)
             schemas[name] = schema
             siblings = {
@@ -496,15 +506,15 @@ def _validate_all_of_kinds(
                 "allOf supports only object inheritance; "
                 f"base type {raw_type!r} is unsupported"
             )
-        is_object = raw_type == "object" or "properties" in schema
+        object_shape = is_object(schema)
         if reference := schema.get("$ref"):
             name = reference.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
             if name in seen:
                 raise GenerationError("cyclic allOf inheritance is unsupported")
-            is_object |= object_part(schemas[name], seen | {name})
+            object_shape |= object_part(schemas[name], seen | {name})
         for part in schema.get("allOf", []):
-            is_object |= object_part(part, seen)
-        return is_object
+            object_shape |= object_part(part, seen)
+        return object_shape
 
     for schema, kind in openapi_nodes(document):
         if (
