@@ -59,9 +59,7 @@ jobs:
         run: uv run --frozen --with mypy==2.4.0 --with httpx2==2.13.1 pytest --no-cov tests/generator/test_typing.py
 
       - name: Verify checked-in preview
-        run: |
-          bash scripts/generate-preview.sh
-          git diff --exit-code -- preview
+        run: bash scripts/generate-preview.sh --check
 
       - name: Build wheel and source distribution
         run: uv build --no-sources
@@ -80,6 +78,45 @@ jobs:
           uv run --isolated --no-project --with "$wheel" httpxgen \
             "$GITHUB_WORKSPACE/specs/api.yml" "$RUNNER_TEMP/release_smoke" \
             --package-name release_smoke --tag payments --tag invoices --check
+          uv run --isolated --no-project --with "$wheel" --with httpx python - "$wheel" <<'PY'
+          import asyncio
+          import json
+          import sys
+          from importlib.metadata import distribution
+          from pathlib import Path
+
+          import httpx
+          import httpxgen
+          import release_smoke
+          from release_smoke import ChargePage, PaymentsClient
+
+          installed = distribution("httpxgen")
+          assert Path(httpxgen.__file__).resolve() == installed.locate_file(
+              "httpxgen/__init__.py"
+          ).resolve()
+          assert json.loads(installed.read_text("direct_url.json"))["url"] == (
+              Path(sys.argv[1]).resolve().as_uri()
+          )
+          assert Path(release_smoke.__file__).resolve().parent == Path.cwd() / "release_smoke"
+
+          def respond(request):
+              assert request.method == "GET"
+              assert request.url.path == "/charges"
+              assert request.url.params["page_size"] == "25"
+              assert request.headers["authorization"] == "Bearer smoke-token"
+              return httpx.Response(200, json={"items": [], "next_cursor": None})
+
+          async def main():
+              async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+                  client = PaymentsClient(
+                      http, "https://example.test", credentials={"bearerAuth": "smoke-token"}
+                  )
+                  page = await client.list_charges()
+                  assert isinstance(page, ChargePage)
+                  assert page.items == [] and page.next_cursor is None
+
+          asyncio.run(main())
+          PY
 
       - name: Store verified distributions
         uses: actions/upload-artifact@v4
