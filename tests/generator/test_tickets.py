@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import inspect
 import json
 import sys
 from base64 import b64encode
@@ -7,6 +8,7 @@ from contextlib import contextmanager
 from datetime import date
 from email import policy
 from email.parser import BytesParser
+from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote
 
 import httpx
@@ -332,6 +334,289 @@ def test_json_omission_in_nested_typed_extras(tmp_path, partial):
         assert json.loads(seen[0].content) == {
             "entry": [defaults, {**defaults, "nullable": None}]
         }
+
+
+def test_response_references_and_status_precedence_after_tag_selection(tmp_path):
+    integer = {"content": {"application/json": {"schema": {"type": "integer"}}}}
+    text = {"content": {"application/json": {"schema": {"type": "string"}}}}
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "tags": ["api"],
+                "responses": {
+                    "default": text,
+                    "2xx": text,
+                    "200": {"$ref": "#/components/responses/Alias"},
+                },
+            }
+        },
+        "/default": {
+            "get": {
+                "operationId": "fallback",
+                "tags": ["api"],
+                "responses": {
+                    "default": integer,
+                },
+            }
+        },
+    }
+    with generated(
+        tmp_path,
+        paths,
+        tags=["api"],
+        components={
+            "responses": {
+                "Alias": {"$ref": "#/components/responses/Real"},
+                "Real": integer,
+            }
+        },
+    ) as package:
+        client = package.TicketApiClient
+        assert inspect.signature(client.run).return_annotation == (int | str)
+        assert inspect.signature(client.fallback).return_annotation is int
+        for status, value in ((200, 123), (220, "range")):
+            _, result = invoke(
+                package,
+                lambda client: client.run(),
+                lambda _, status=status, value=value: httpx.Response(
+                    status, json=value
+                ),
+            )
+            assert result == value
+        with pytest.raises(package.ApiError) as error:
+            invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(404, json="default"),
+            )
+        assert error.value.detail == "default"
+        _, result = invoke(
+            package,
+            lambda client: client.fallback(),
+            lambda _: httpx.Response(201, json=7),
+        )
+        assert result == 7
+        with pytest.raises(package.ApiError) as error:
+            invoke(
+                package,
+                lambda client: client.fallback(),
+                lambda _: httpx.Response(500, json=9),
+            )
+        assert error.value.detail == 9
+
+
+@pytest.mark.parametrize("key", ["24X", "XXX", "099", "600", "2000"])
+def test_invalid_response_status_names_route_and_key(tmp_path, key):
+    paths = {"/run": {"get": {"operationId": "run", "responses": {"204": {}, key: {}}}}}
+    with (
+        pytest.raises(GenerationError, match=rf"GET /run.*{key!r}"),
+        generated(tmp_path, paths),
+    ):
+        pytest.fail("Expected a generation error")
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_response_reference_chain_reports_missing_target_or_cycle(tmp_path, cycle):
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "200": {"$ref": "#/components/responses/Alias"},
+                },
+            }
+        }
+    }
+    target = "Alias" if cycle else "Missing"
+    with (
+        pytest.raises(
+            GenerationError, match="cyclic responses reference" if cycle else "Missing"
+        ),
+        generated(
+            tmp_path,
+            paths,
+            components={
+                "responses": {"Alias": {"$ref": f"#/components/responses/{target}"}}
+            },
+        ),
+    ):
+        pytest.fail("Expected a generation error")
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_json_null_validates_payload_and_response_media(tmp_path, binary):
+    content = {"application/json": {"schema": {"type": "null"}}}
+    if binary:
+        content["application/octet-stream"] = {}
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {"200": {"content": content}, "204": {}},
+            }
+        }
+    }
+
+    with generated(tmp_path, paths) as package:
+        for status, body, headers in (
+            (200, b"null", {"Content-Type": " Application/JSON ; charset=utf-8 "}),
+            (204, b"", {"Content-Type": "text/plain"}),
+        ):
+            _, result = invoke(
+                package,
+                lambda client: client.run(),
+                lambda _, status=status, body=body, headers=headers: httpx.Response(
+                    status, content=body, headers=headers
+                ),
+            )
+            assert result is None
+        for body, media in (
+            (b'"wrong"', "application/json"),
+            (b"", "application/json"),
+            (b"{", "application/json"),
+            (b"null", "text/html"),
+        ):
+            with pytest.raises(package.ResponseValidationError) as error:
+                invoke(
+                    package,
+                    lambda client: client.run(),
+                    lambda _, body=body, media=media: httpx.Response(
+                        200, content=body, headers={"Content-Type": media}
+                    ),
+                )
+            assert error.value.status_code == 200
+        if binary:
+            with pytest.raises(package.ResponseValidationError, match="Content-Type"):
+                invoke(
+                    package,
+                    lambda client: client.run(),
+                    lambda _: httpx.Response(200, content=b"null"),
+                )
+        else:
+            _, result = invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(200, content=b"null"),
+            )
+            assert result is None
+
+
+def test_documented_error_media_retain_typed_required_headers(tmp_path):
+    count = {"required": True, "schema": {"type": "integer"}}
+    problem = {
+        "type": "object",
+        "properties": {"code": {"type": "string"}, "message": {"type": "string"}},
+    }
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "204": {"headers": {"X-Count": count}},
+                    "400": {
+                        "headers": {
+                            "X-Count": count,
+                            "_trace": {"schema": {"type": "integer"}},
+                        },
+                        "content": {
+                            "application/json": {"schema": problem},
+                            "text/plain": {},
+                        },
+                    },
+                },
+            }
+        }
+    }
+    with generated(tmp_path, paths) as package:
+
+        class FakeTransport:
+            async def request(self, **kwargs):
+                return SimpleNamespace(status_code=204, headers={"x-count": "2"})
+
+        client = package.TicketApiClient(FakeTransport(), "https://example.test")
+        assert asyncio.run(client.run()).x_count == 2
+        for media, body in (
+            ("application/json", b'{"message":"bad","code":"x"}'),
+            ("text/plain", b"bad"),
+        ):
+            headers = {"Content-Type": media, "x-count": "7", "_trace": "42"}
+            with pytest.raises(package.ApiError) as error:
+                invoke(
+                    package,
+                    lambda client: client.run(),
+                    lambda _, headers=headers, body=body: httpx.Response(
+                        400, headers=headers, content=body
+                    ),
+                )
+            detail = error.value.detail
+            assert type(detail) is package.RunResult400
+            assert detail.x_count == 7 and detail.field_trace == 42
+            assert error.value.raw_body == body.decode()
+            assert error.value.response.status_code == 400
+            if media == "application/json":
+                assert error.value.message == "bad" and error.value.code == "x"
+            else:
+                assert detail.body == "bad"
+        with pytest.raises(
+            package.ResponseValidationError, match="missing required response header"
+        ):
+            invoke(package, lambda client: client.run(), lambda _: httpx.Response(204))
+        with pytest.raises(package.ResponseValidationError, match="valid integer"):
+            invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(400, text="bad", headers={"x-count": "bad"}),
+            )
+
+
+def test_binary_response_validates_media_and_required_headers(tmp_path):
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "200": {
+                        "headers": {
+                            "X-Count": {"required": True, "schema": {"type": "integer"}}
+                        },
+                        "content": {"application/octet-stream": {}},
+                    }
+                },
+            }
+        }
+    }
+    with generated(tmp_path, paths) as package:
+
+        async def stream(client):
+            async with client.stream_run() as result:
+                return result.x_count, result.body.media_type
+
+        for action in (lambda client: client.run(), stream):
+            _, result = invoke(
+                package,
+                action,
+                lambda _: httpx.Response(
+                    200, content=b"file", headers={"x-count": "3"}
+                ),
+            )
+            assert result == (3, "application/octet-stream") or (
+                result.x_count,
+                result.body,
+            ) == (3, b"file")
+            with pytest.raises(
+                package.ResponseValidationError,
+                match="missing required response header",
+            ):
+                invoke(package, action, lambda _: httpx.Response(200, content=b"file"))
+            with pytest.raises(package.ResponseValidationError, match="Content-Type"):
+                invoke(
+                    package,
+                    action,
+                    lambda _: httpx.Response(
+                        200, content=b"file", headers={"Content-Type": "text/plain"}
+                    ),
+                )
 
 
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
@@ -2601,8 +2886,6 @@ def generated(
             **spec_options,
         }
     )
-    if len(tags) == 1:
-        spec = filter_operations_by_tags(spec, tags)
     write_client(
         spec=spec,
         package_dir=tmp_path / "ticket_api",

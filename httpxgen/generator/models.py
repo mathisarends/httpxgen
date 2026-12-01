@@ -194,7 +194,9 @@ def _render_response_model(response: Response) -> str:
         f"    body: {response.annotation}",
     ]
     fields.extend(
-        f"    {header.name}: {optional_annotation(header.annotation)} = None"
+        f"    {header.name}: {header.annotation}"
+        if header.required
+        else f"    {header.name}: {optional_annotation(header.annotation)} = None"
         for header in response.headers
     )
     block = f"class {response.result_annotation}(BaseModel):\n" + "\n".join(fields)

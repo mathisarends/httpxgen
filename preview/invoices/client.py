@@ -24,6 +24,7 @@ from preview.shared import (
     ResponseValidationError,
     TransportError,
     apply_security,
+    match_response_media_type,
     merge_headers,
     serialize_json_body,
     serialize_path,
@@ -106,9 +107,11 @@ class InvoicesClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return InvoicePage.model_validate(response.json())
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -159,12 +162,15 @@ class InvoicesClient:
 
         try:
             if response.status_code == 201:
+                match_response_media_type(response.headers, ('application/json',))
                 return Invoice.model_validate(response.json())
-            if response.status_code == 422:
+            elif response.status_code == 422:
+                match_response_media_type(response.headers, ('application/json',))
                 detail = ApiErrorModel.model_validate(response.json())
                 raise ApiError(response.status_code, response.text, detail, response)
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -207,12 +213,15 @@ class InvoicesClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return Invoice.model_validate(response.json())
-            if response.status_code == 404:
+            elif response.status_code == 404:
+                match_response_media_type(response.headers, ('application/json',))
                 detail = ApiErrorModel.model_validate(response.json())
                 raise ApiError(response.status_code, response.text, detail, response)
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -255,12 +264,15 @@ class InvoicesClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return Invoice.model_validate(response.json())
-            if response.status_code == 409:
+            elif response.status_code == 409:
+                match_response_media_type(response.headers, ('application/json',))
                 detail = ApiErrorModel.model_validate(response.json())
                 raise ApiError(response.status_code, response.text, detail, response)
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:

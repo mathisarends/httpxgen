@@ -37,7 +37,9 @@ from preview.shared import (
     UploadInput,
     apply_security,
     binary_content,
+    match_response_media_type,
     merge_headers,
+    read_response_header,
     scalar,
     serialize_form_body,
     serialize_json_body,
@@ -122,9 +124,11 @@ class PaymentsClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return ChargePage.model_validate(response.json())
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -175,28 +179,23 @@ class PaymentsClient:
 
         try:
             if response.status_code == 201:
+                match_response_media_type(response.headers, ('application/json',))
                 return CreateChargeResult201(
                     body=Charge.model_validate(response.json()),
-                    x_request_id=(
-                        TypeAdapter(UUID).validate_python(
-                            response.headers["X-Request-ID"]
-                        )
-                        if "X-Request-ID" in response.headers
-                        else None
+                    x_request_id=read_response_header(
+                        response.headers, "X-Request-ID", UUID,
                     ),
-                    x_rate_limit_remaining=(
-                        TypeAdapter(int).validate_python(
-                            response.headers["X-RateLimit-Remaining"]
-                        )
-                        if "X-RateLimit-Remaining" in response.headers
-                        else None
+                    x_rate_limit_remaining=read_response_header(
+                        response.headers, "X-RateLimit-Remaining", int,
                     ),
                 )
-            if response.status_code == 402:
+            elif response.status_code == 402:
+                match_response_media_type(response.headers, ('application/json',))
                 detail = ChargeError.model_validate(response.json())
                 raise ApiError(response.status_code, response.text, detail, response)
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -239,9 +238,11 @@ class PaymentsClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return TypeAdapter(list[ChargeEvent]).validate_python(response.json())
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -292,9 +293,11 @@ class PaymentsClient:
 
         try:
             if response.status_code == 201:
+                match_response_media_type(response.headers, ('application/json',))
                 return CustomerProfileResponse.model_validate(response.json())
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -338,8 +341,9 @@ class PaymentsClient:
         try:
             if response.status_code == 204:
                 return None
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -390,8 +394,9 @@ class PaymentsClient:
         try:
             if response.status_code == 204:
                 return None
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -452,19 +457,16 @@ class PaymentsClient:
 
         try:
             if response.status_code == 200:
-                response_content_type = response.headers.get("Content-Type", "")
-                response_content_type = response_content_type.split(";", 1)[0].lower()
-                if response_content_type == "application/json":
-                    detail = CustomerProfileResponse.model_validate(response.json())
-                elif response_content_type == "text/plain":
-                    detail = response.text
+                response_content_type = match_response_media_type(
+                    response.headers, ('application/json', 'text/plain')
+                )
+                if response_content_type == 'application/json':
+                    return CustomerProfileResponse.model_validate(response.json())
                 else:
-                    raise ValueError(
-                        f"unsupported response Content-Type: {response_content_type}"
-                    )
-                return detail
+                    return response.text
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -512,8 +514,9 @@ class PaymentsClient:
         try:
             if response.status_code == 204:
                 return None
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -554,12 +557,15 @@ class PaymentsClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return Customer.model_validate(response.json())
-            if response.status_code == 404:
+            elif response.status_code == 404:
+                match_response_media_type(response.headers, ('application/json',))
                 detail = ApiErrorModel.model_validate(response.json())
                 raise ApiError(response.status_code, response.text, detail, response)
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -610,9 +616,11 @@ class PaymentsClient:
 
         try:
             if response.status_code == 201:
+                match_response_media_type(response.headers, ('application/json',))
                 return TypeAdapter(PaymentMethod).validate_python(response.json())
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:
@@ -663,9 +671,11 @@ class PaymentsClient:
 
         try:
             if response.status_code == 200:
+                match_response_media_type(response.headers, ('application/json',))
                 return TypeAdapter(PaymentMethod).validate_python(response.json())
+            else:
+                raise ApiError(response.status_code, response.text, response=response)
 
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:

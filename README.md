@@ -349,6 +349,9 @@ buffered method remains available for small responses:
 For endpoints with mixed success representations, buffered methods return the
 declared bytes/model/text/None union. Streaming variants yield `BinaryStream`
 for binary content and the parsed value for JSON, text, or empty successes.
+For documented responses with a body, a supplied `Content-Type` must match one
+of the declared media types. When the header is absent, the client uses the
+declared media type if there is exactly one choice.
 
 Binary successes with declared headers return a typed result whose `body` is
 bytes and whose fields contain validated headers. Their streaming variants

@@ -10,6 +10,8 @@ from io import TextIOBase
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, runtime_checkable
 
+from pydantic import TypeAdapter
+
 from preview.shared.errors import ClientError, TransportError
 
 if TYPE_CHECKING:
@@ -126,6 +128,29 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return next(
         (value for key, value in headers.items() if key.lower() == lower_name), None
     )
+
+
+def match_response_media_type(headers: Mapping[str, str], expected: tuple[str, ...]) -> str:
+    value = _header(headers, "Content-Type")
+    if value is None and len(expected) == 1:
+        return expected[0]
+    if value is not None:
+        media_type = value.split(";", 1)[0].strip().lower()
+        if media_type in expected:
+            return media_type
+    raise ValueError(f"unsupported response Content-Type: {value!r}; expected {', '.join(expected)}")
+
+
+def read_response_header(
+    headers: Mapping[str, str], name: str, annotation: Any, *,
+    required: bool = False, array: bool = False,
+) -> Any:
+    value = _header(headers, name)
+    if value is None:
+        if required:
+            raise ValueError(f"missing required response header {name!r}")
+        return None
+    return TypeAdapter(annotation).validate_python(value.split(",") if array else value)
 
 
 def _content_length(headers: Mapping[str, str]) -> int | None:
