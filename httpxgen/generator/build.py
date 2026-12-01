@@ -93,6 +93,7 @@ def generate_workspace(
     """Render one client package per tag around a shared support package."""
     _validate_http_client(http_client)
     tags = tuple(dict.fromkeys(tags))
+    tag_packages = _tag_packages(tags)
     spec = normalize_inline_schemas(
         filter_operations_by_tags(spec, tags, schema_tags=schema_tags)
     )
@@ -106,13 +107,34 @@ def generate_workspace(
     validate_workspace_names(
         schemas,
         operations_by_tag,
-        [f"{class_name(identifier(tag))}Client" for tag in tags],
+        [client_name for _, client_name in tag_packages.values()],
     )
+    for tag, (_, client_name) in tag_packages.items():
+        validate_package_names(schemas, operations_by_tag[tag], client_name)
+
+    operations = {
+        (operation.method, operation.path): operation
+        for tagged in operations_by_tag.values()
+        for operation in tagged
+    }
+    route_counts = Counter(
+        (operation.method, operation.path)
+        for tagged in operations_by_tag.values()
+        for operation in tagged
+    )
+    shared_responses = tuple(
+        operation for route, operation in operations.items() if route_counts[route] > 1
+    )
+    shared_result_names = {
+        name
+        for operation in shared_responses
+        for name in response_model_names(operation)
+    }
     owners = _schema_owners(spec, tags)
     shared_schemas = {
         name: schema for name, schema in schemas.items() if owners[name] is None
     }
-    shared_names = frozenset(exported_model_names(shared_schemas))
+    shared_names = frozenset(exported_model_names(shared_schemas)) | shared_result_names
     shared_module = f"{package_name}.{_SHARED}"
 
     files = {
@@ -128,16 +150,18 @@ def generate_workspace(
         f"{_SHARED}/serialization.py": render_serialization(
             read_security_schemes(spec)
         ),
-        f"{_SHARED}/models.py": render_models(schemas, defined=shared_schemas),
+        f"{_SHARED}/models.py": render_models(
+            schemas,
+            defined=shared_schemas,
+            response_operations=shared_responses,
+            transport_module=f"{shared_module}.transport",
+        ),
         f"{_SHARED}/__init__.py": render_template(TemplateName.SHARED_INIT),
     }
     clients: list[tuple[str, str]] = []
     exports: dict[str, list[str]] = {}
-    for tag in tags:
-        module = identifier(tag)
-        client_name = f"{class_name(module)}Client"
+    for tag, (module, client_name) in tag_packages.items():
         operations = operations_by_tag[tag]
-        validate_package_names(schemas, operations, client_name)
         defined = {name for name, owner in owners.items() if owner == tag}
         layout = Layout(
             errors=shared_module,
@@ -167,12 +191,41 @@ def generate_workspace(
             external=[(f"{shared_module}.models", sorted(shared_names))],
             transport_module=layout.transport,
             support_types=False,
+            response_operations=[
+                operation
+                for operation in operations
+                if route_counts[operation.method, operation.path] == 1
+            ],
+            reexports=shared_result_names.intersection(models),
         )
         files[f"{module}/__init__.py"] = render_client_package_init(client_name, models)
         clients.append((module, client_name))
-        exports[module] = models
+        exports[module] = [name for name in models if name not in shared_result_names]
     files["__init__.py"] = render_workspace_init(clients, exports, sorted(shared_names))
     return _finish(files)
+
+
+def _tag_packages(tags: Sequence[str]) -> dict[str, tuple[str, str]]:
+    packages: dict[str, tuple[str, str]] = {}
+    by_module: dict[str, str] = {}
+    by_class: dict[str, str] = {}
+    for tag in tags:
+        module = identifier(tag)
+        name = f"{class_name(module)}Client"
+        if not module.isidentifier() or module in {_SHARED, "__init__", "__pycache__"}:
+            raise GenerationError(f"tag {tag!r} cannot use workspace path {module!r}")
+        if module in by_module:
+            raise GenerationError(
+                f"tags {by_module[module]!r} and {tag!r} "
+                f"share workspace path {module!r}"
+            )
+        if name in by_class:
+            raise GenerationError(
+                f"tags {by_class[name]!r} and {tag!r} share client class {name!r}"
+            )
+        by_module[module] = by_class[name] = tag
+        packages[tag] = (module, name)
+    return packages
 
 
 def _schema_owners(spec: OpenAPISpec, tags: Sequence[str]) -> dict[str, str | None]:

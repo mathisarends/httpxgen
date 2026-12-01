@@ -64,9 +64,13 @@ def render_models(
     external: Sequence[tuple[str, Sequence[str]]] = (),
     transport_module: str = "transport",
     support_types: bool = True,
+    response_operations: Sequence[Operation] | None = None,
+    reexports: Collection[str] = (),
 ) -> str:
     """Render the models of `defined`, resolving references against `schemas`."""
     defined = set(schemas) if defined is None else set(defined)
+    if response_operations is None:
+        response_operations = operations
     query_names = [
         query_model_name(operation)
         for operation in operations
@@ -121,7 +125,7 @@ def render_models(
         ),
         *(
             _render_response_model(response)
-            for operation in operations
+            for operation in response_operations
             for response in operation.responses
             if response.result_annotation is not None
         ),
@@ -140,7 +144,9 @@ def render_models(
         body = f"{_ONE_OF_VALIDATOR}\n\n\n{body}"
     if "ByteValue" in body or "ByteValue" in operation_annotations:
         body = f"{_BYTE_VALUE}\n\n\n{body}"
-    imports = _render_model_imports(body, external, transport_module, support_types)
+    imports = _render_model_imports(
+        body, external, transport_module, support_types, reexports
+    )
     return render_template(
         TemplateName.MODELS, imports=imports, body=body, support_types=support_types
     )
@@ -230,6 +236,7 @@ def _render_model_imports(
     external: Sequence[tuple[str, Sequence[str]]] = (),
     transport_module: str = "transport",
     support_types: bool = True,
+    reexports: Collection[str] = (),
 ) -> str:
     lines: list[str] = []
     if "b64decode(" in body:
@@ -268,9 +275,12 @@ def _render_model_imports(
             lines.append("")
         lines.extend(_render_import("from pydantic import", pydantic_names))
     for module, names in sorted(external):
-        used = used_names(body, tuple(names))
+        used = [
+            *used_names(body, tuple(name for name in names if name not in reexports)),
+            *(f"{name} as {name}" for name in names if name in reexports),
+        ]
         if used:
-            lines.extend(["", f"from {module} import {', '.join(used)}"])
+            lines.extend(["", *_render_import(f"from {module} import", used)])
     if "BinaryStream" in body:
         lines.extend(["", f"from {transport_module} import BinaryStream"])
     return "\n".join(lines)

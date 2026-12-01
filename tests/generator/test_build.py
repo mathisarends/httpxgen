@@ -1,7 +1,9 @@
+import asyncio
 import importlib
 import sys
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from httpxgen import OpenAPISpec, write_client
@@ -395,7 +397,41 @@ def test_generate_workspace_allows_distinct_response_models_per_tag():
     assert "class GetOtherResult200(BaseModel):" in files["beta/models.py"]
 
 
-def test_generate_workspace_allows_one_operation_shared_by_several_tags():
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ("a-b", "a_b"),
+        ("a_b", "a-b"),
+        ("shared", "extra"),
+        ("extra", "shared"),
+        ("a-b", "a--b"),
+    ],
+)
+def test_workspace_rejects_tag_layout_collisions_before_writing(tmp_path, tags):
+    raw = _two_tag_spec("first", "second").model_dump(by_alias=True, exclude_none=True)
+    raw["paths"]["/a"]["get"]["tags"] = [tags[0]]
+    raw["paths"]["/b"]["get"]["tags"] = [tags[1]]
+    package_dir = tmp_path / "api"
+    with pytest.raises(
+        GenerationError, match=r"tags?.*workspace path|tags.*client class"
+    ) as error:
+        write_client(
+            spec=OpenAPISpec.model_validate(raw), package_dir=package_dir, tags=tags
+        )
+    assert tags[0] in str(error.value) or tags[1] == "shared"
+    assert tags[1] in str(error.value) or tags[0] == "shared"
+    assert not package_dir.exists()
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_generate_workspace_allows_one_operation_shared_by_several_tags(
+    tmp_path, monkeypatch, binary
+):
+    media_type, schema = (
+        ("application/octet-stream", {"type": "string", "format": "binary"})
+        if binary
+        else ("application/json", {"type": "string"})
+    )
     spec = OpenAPISpec.model_validate(
         {
             "openapi": "3.1.0",
@@ -408,11 +444,9 @@ def test_generate_workspace_allows_one_operation_shared_by_several_tags():
                             "200": {
                                 "description": "ok",
                                 "headers": {
-                                    "X-Request-Id": {"schema": {"type": "string"}}
+                                    "X-Request-Id": {"schema": {"type": "integer"}}
                                 },
-                                "content": {
-                                    "application/json": {"schema": {"type": "string"}}
-                                },
+                                "content": {media_type: {"schema": schema}},
                             }
                         },
                     }
@@ -421,7 +455,50 @@ def test_generate_workspace_allows_one_operation_shared_by_several_tags():
         }
     )
 
-    files = generate_workspace(spec, ["alpha", "beta"], "api")
+    tags = ["alpha", "beta"]
+    files = generate_workspace(spec, tags, "shared_results_api")
+    assert "class GetThingResult200(BaseModel):" in files["shared/models.py"]
+    for tag in tags:
+        assert "class GetThingResult200(BaseModel):" not in files[f"{tag}/models.py"]
 
-    assert "class GetThingResult200(BaseModel):" in files["alpha/models.py"]
-    assert "class GetThingResult200(BaseModel):" in files["beta/models.py"]
+    package_name = "shared_results_api"
+    write_client(spec=spec, package_dir=tmp_path / package_name, tags=tags)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    package = importlib.import_module(package_name)
+
+    def respond(request):
+        assert request.url.path == "/a"
+        headers = {"Content-Type": media_type, "X-Request-Id": "42"}
+        if binary:
+            return httpx.Response(200, headers=headers, content=b"wire")
+        return httpx.Response(200, headers=headers, json="wire")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            for tag in tags:
+                tag_package = importlib.import_module(f"{package_name}.{tag}")
+                client_type = getattr(tag_package, f"{tag.title()}Client")
+                client = client_type(http, "https://example.test")
+                result = await client.get_thing()
+                assert type(result) is package.GetThingResult200
+                assert tag_package.GetThingResult200 is package.GetThingResult200
+                assert result.body == (b"wire" if binary else "wire")
+                assert result.x_request_id == 42
+                if binary:
+                    async with client.stream_get_thing() as streamed:
+                        assert type(streamed) is package.GetThingResult200Stream
+                        assert tag_package.GetThingResult200Stream is type(streamed)
+                        assert streamed.x_request_id == 42
+                        assert (
+                            b"".join(
+                                [chunk async for chunk in streamed.body.iter_bytes()]
+                            )
+                            == b"wire"
+                        )
+
+    try:
+        asyncio.run(run())
+    finally:
+        for module in list(sys.modules):
+            if module == package_name or module.startswith(f"{package_name}."):
+                del sys.modules[module]
