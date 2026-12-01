@@ -148,9 +148,10 @@ def _render_client_imports(
     lines = [f"from collections.abc import {', '.join(sorted(collection_names))}"]
     if any(_has_binary_success(operation) for operation in operations):
         lines.append("from contextlib import AsyncExitStack, asynccontextmanager")
-    datetime_names = used_names(annotations, ("date", "datetime"))
+    datetime_names = used_names(annotations, ("_date", "_datetime"))
     if datetime_names:
-        lines.append(f"from datetime import {', '.join(datetime_names)}")
+        names = ", ".join(f"{name[1:]} as {name}" for name in datetime_names)
+        lines.append(f"from datetime import {names}")
     lines.append(f"from typing import {', '.join(dict.fromkeys(typing_names))}")
     if "UUID" in annotations:
         lines.append("from uuid import UUID")

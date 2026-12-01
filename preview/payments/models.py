@@ -4,7 +4,8 @@
 
 
 import json
-from datetime import datetime
+from collections.abc import Mapping as _Mapping
+from datetime import datetime as _datetime
 from enum import StrEnum
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
@@ -16,6 +17,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    model_validator,
 )
 
 from preview.shared.models import BaseEntity, Money
@@ -73,7 +75,7 @@ class Address(BaseModel):
 class AuditInfo(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
-    updated_at: datetime
+    updated_at: _datetime
 
 
 class BankTransferPaymentMethod(BaseModel):
@@ -121,7 +123,7 @@ class ChargeCreatedEvent(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     type: Literal[ChargeEventType.CHARGE_CREATED]
-    occurred_at: datetime
+    occurred_at: _datetime
     charge: Charge
 
 
@@ -137,7 +139,7 @@ class ChargeRefundedEvent(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     type: Literal[ChargeEventType.CHARGE_REFUNDED]
-    occurred_at: datetime
+    occurred_at: _datetime
     amount: Money
     reason: Literal["duplicate", "fraudulent", "requested_by_customer"] = None
 
@@ -187,6 +189,15 @@ class CustomerProfileRequest(BaseModel):
 
     display_name: str
     invitation_code: str
+    @model_validator(mode="before")
+    @classmethod
+    def _httpxgen_exclude_CustomerProfileRequest(
+        cls, value: Any
+    ) -> Any:
+        if isinstance(value, _Mapping):
+            excluded = ('id',)
+            return {key: item for key, item in value.items() if key not in excluded}
+        return value
 
 
 class CustomerProfileResponse(BaseModel):
@@ -194,6 +205,15 @@ class CustomerProfileResponse(BaseModel):
 
     id: str
     display_name: str
+    @model_validator(mode="before")
+    @classmethod
+    def _httpxgen_exclude_CustomerProfileResponse(
+        cls, value: Any
+    ) -> Any:
+        if isinstance(value, _Mapping):
+            excluded = ('invitation_code',)
+            return {key: item for key, item in value.items() if key not in excluded}
+        return value
 
 
 class ImportCustomerProfileBody(BaseModel):

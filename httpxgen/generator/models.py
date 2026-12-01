@@ -21,6 +21,7 @@ from httpxgen.generator.operations import (
     stream_result_name,
 )
 from httpxgen.generator.schema import (
+    EXCLUDED_PROPERTIES,
     is_object,
     object_additional_properties,
     ordered_schemas,
@@ -243,7 +244,9 @@ def _render_model_imports(
         lines.append("from base64 import b64decode, b64encode")
     if "json." in body:
         lines.append("import json")
-    datetime_names = used_names(body, ("date", "datetime"))
+    if "_Mapping" in body:
+        lines.append("from collections.abc import Mapping as _Mapping")
+    datetime_names = used_names(body, ("_date", "_datetime"))
     typing_names = used_names(body, ("Annotated", "Any", "ClassVar", "Literal", "Self"))
     pydantic_names = used_names(
         body,
@@ -259,7 +262,8 @@ def _render_model_imports(
         ),
     )
     if datetime_names:
-        lines.append(f"from datetime import {', '.join(datetime_names)}")
+        names = ", ".join(f"{name[1:]} as {name}" for name in datetime_names)
+        lines.append(f"from datetime import {names}")
     if support_types or "StrEnum" in body:
         lines.append("from enum import StrEnum")
     if typing_names:
@@ -483,7 +487,8 @@ def _render_component(
 
     base = ", ".join(bases) if bases else "BaseModel"
     properties = own_schema.get("properties", {})
-    required = set(own_schema.get("required", []))
+    excluded = set(own_schema.get(EXCLUDED_PROPERTIES, ()))
+    required = set(own_schema.get("required", [])) - excluded
     field_names = [field_identifier(item) for item in properties]
     if len(field_names) != len(set(field_names)):
         raise GenerationError(f"{name}: property names collide in Python")
@@ -508,6 +513,20 @@ def _render_component(
             f"dict[str, {schema_type(additional, schemas)}]", forward_names
         )
         fields.append(f"__pydantic_extra__: {annotation} = Field(init=False)")
+    if excluded:
+        excluded |= {field_identifier(key) for key in excluded}
+        fields.append(
+            '@model_validator(mode="before")\n'
+            "    @classmethod\n"
+            f"    def _httpxgen_exclude_{component_class_name}(\n"
+            "        cls, value: Any\n"
+            "    ) -> Any:\n"
+            "        if isinstance(value, _Mapping):\n"
+            f"            excluded = {tuple(sorted(excluded))!r}\n"
+            "            return {key: item for key, item in value.items() "
+            "if key not in excluded}\n"
+            "        return value"
+        )
     required_keys = sorted(required - properties.keys())
     if required_keys or "minProperties" in own_schema or "maxProperties" in own_schema:
         fields.append(

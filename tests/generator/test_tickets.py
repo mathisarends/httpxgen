@@ -808,6 +808,218 @@ def test_all_of_preserves_closed_base_and_inline_size_constraints(tmp_path):
                 package.Derived.model_validate(value)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_recursive_directional_models_omit_only_excluded_wire_keys(tmp_path, reverse):
+    ref_a = {"$ref": "#/components/schemas/A"}
+    schemas = {
+        "A": {
+            "type": "object",
+            "required": ["server-stamp", "secret-key", "label"],
+            "properties": {
+                "b": {"$ref": "#/components/schemas/B"},
+                "server-stamp": {"type": "integer", "readOnly": True},
+                "secret-key": {"type": "string", "writeOnly": True},
+                "label": {"type": "string"},
+            },
+        },
+        "B": {"type": "object", "required": ["a"], "properties": {"a": ref_a}},
+    }
+    if reverse:
+        schemas = dict(reversed(schemas.items()))
+    media = {"application/json": {"schema": ref_a}}
+    paths = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "requestBody": {"required": True, "content": media},
+                "responses": {"200": {"content": media}},
+            }
+        }
+    }
+    request_leaf = {"label": "leaf", "secret-key": "nested"}
+    response_leaf = {"label": "leaf", "server-stamp": 12}
+    request = {
+        "label": "root",
+        "secret-key": "x",
+        "extra": 7,
+        "b": {"a": request_leaf | {"server_stamp": 99}},
+        "server-stamp": 42,
+    }
+    response = {
+        "label": "root",
+        "server-stamp": 11,
+        "extra": 8,
+        "b": {"a": response_leaf | {"secret_key": "nested"}},
+        "secret-key": "x",
+    }
+    with generated(tmp_path, paths, schemas) as package:
+        seen, result = invoke(
+            package,
+            lambda client: client.run(request),
+            lambda _: httpx.Response(200, json=response),
+        )
+        assert package.ARequest.model_fields["b"].annotation is package.BRequest
+        assert get_type_hints(package.BRequest)["a"] is package.ARequest
+        assert json.loads(seen[0].content) == {
+            "label": "root",
+            "secret-key": "x",
+            "extra": 7,
+            "b": {"a": request_leaf},
+        }
+        assert (
+            type(result.b) is package.BResponse
+            and type(result.b.a) is package.AResponse
+        )
+        assert result.model_dump(by_alias=True, exclude_unset=True) == {
+            "label": "root",
+            "server-stamp": 11,
+            "extra": 8,
+            "b": {"a": response_leaf},
+        }
+        with pytest.raises(package.RequestValidationError):
+            invoke(
+                package,
+                lambda client: client.run(
+                    request | {"b": {"a": {"label": "missing secret"}}}
+                ),
+            )
+        with pytest.raises(package.ResponseValidationError):
+            invoke(
+                package,
+                lambda client: client.run(request),
+                lambda _: httpx.Response(
+                    200, json=response | {"b": {"a": {"label": "missing stamp"}}}
+                ),
+            )
+
+
+def test_directional_schema_processing_preserves_literal_data(tmp_path):
+    literal = {
+        "properties": {"label": "ok"},
+        "required": ["missing"],
+        "readOnly": True,
+        "writeOnly": True,
+        "$ref": "#/components/schemas/Missing",
+    }
+    ref = {"$ref": "#/components/schemas/Row"}
+    media = {"application/json": {"schema": ref}}
+    paths = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "requestBody": {"required": True, "content": media},
+                "responses": {"204": {}},
+            }
+        }
+    }
+    schemas = {
+        "Row": {
+            "type": "object",
+            "properties": {
+                "stamp": {"type": "integer", "readOnly": True},
+                "metadata": {"type": "object", "default": literal, "example": literal},
+            },
+        },
+        "Value": {"const": literal, "enum": [literal], "example": literal},
+    }
+    spec = OpenAPISpec.model_validate(
+        {"openapi": "3.1.0", "paths": paths, "components": {"schemas": schemas}}
+    )
+    normalized = normalize_inline_schemas(spec).components.schemas
+    metadata = normalized["RowRequest"]["properties"]["metadata"]
+    assert metadata["default"] == metadata["example"] == literal
+    assert normalized["Value"] == schemas["Value"]
+    with generated(tmp_path, paths, {"Row": schemas["Row"]}) as package:
+        seen, _ = invoke(package, lambda client: client.run({}))
+        assert json.loads(seen[0].content) == {"metadata": literal}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("explicit", [None, "const", "enum"])
+def test_discriminator_keeps_every_alias_for_a_variant(tmp_path, reverse, explicit):
+    mapping = {"dog": "Dog", "hound": "#/components/schemas/Dog", "cat": "Cat"}
+    if reverse:
+        mapping = dict(reversed(mapping.items()))
+    schemas = {
+        name: {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {"kind": {"type": "string"}},
+        }
+        for name in ("Dog", "Cat")
+    }
+    if explicit:
+        schemas["Dog"]["properties"]["kind"][explicit] = (
+            "dog" if explicit == "const" else ["dog", "other"]
+        )
+    schemas["Pet"] = {
+        "oneOf": [
+            {"$ref": "#/components/schemas/Dog"},
+            {"$ref": "#/components/schemas/Cat"},
+        ],
+        "discriminator": {"propertyName": "kind", "mapping": mapping},
+    }
+    media = {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}
+    paths = {
+        "/pet": {
+            "get": {"operationId": "pet", "responses": {"200": {"content": media}}}
+        }
+    }
+    if explicit:
+        with (
+            pytest.raises(GenerationError, match=r"'hound' conflicts with Dog[.]kind"),
+            generated(tmp_path, paths, schemas),
+        ):
+            pytest.fail("Expected a generation error")
+        return
+    with generated(tmp_path, paths, schemas) as package:
+        for value in ("dog", "hound"):
+            data = {"kind": value}
+            direct = package.Dog.model_validate(data)
+            assert direct.model_dump(mode="json") == data
+            _, result = invoke(
+                package,
+                lambda client: client.pet(),
+                lambda _, data=data: httpx.Response(200, json=data),
+            )
+            assert type(result) is package.Dog
+            assert result.model_dump(mode="json") == data
+
+
+def test_date_and_datetime_annotations_survive_matching_field_names(tmp_path):
+    schema = {
+        "type": "object",
+        "properties": {
+            "date": {"type": "string", "format": "date"},
+            "datetime": {"type": "string", "format": "date-time"},
+        },
+    }
+    media = {"application/json": {"schema": {"$ref": "#/components/schemas/Time"}}}
+    paths = {
+        "/time": {
+            "get": {"operationId": "getTime", "responses": {"200": {"content": media}}}
+        }
+    }
+    with generated(tmp_path, paths, {"Time": schema}) as package:
+        assert package.Time().date is None and package.Time().datetime is None
+        values = {"date": "2024-01-03", "datetime": "2024-01-03T12:00:00Z"}
+        direct = package.Time.model_validate(values)
+        assert direct.date == date(2024, 1, 3)
+        assert direct.datetime.isoformat() == "2024-01-03T12:00:00+00:00"
+        _, result = invoke(
+            package,
+            lambda client: client.get_time(),
+            lambda _: httpx.Response(200, json=values),
+        )
+        assert result == direct
+        with pytest.raises(package.ResponseValidationError):
+            invoke(
+                package,
+                lambda client: client.get_time(),
+                lambda _: httpx.Response(200, json=values | {"date": "wrong"}),
+            )
+
+
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
 @pytest.mark.parametrize("workspace", [False, True])
 def test_043_nested_byte_fields_round_trip_as_base64(tmp_path, version, workspace):

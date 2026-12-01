@@ -629,6 +629,10 @@ Required object keys without declared property schemas retain presence checks
 and their additional-property validation, including inherited and directional
 models. Their values remain unconstrained when additional properties are allowed.
 
+Directional models omit known `readOnly` keys from requests and `writeOnly` keys
+from responses, including when input uses the generated Python field name.
+Unrelated extra properties follow the schema's usual extra-property policy.
+
 OpenAPI 3.2 documents are accepted with the same feature set as 3.1, plus
 reusable `components.mediaTypes` references. Streaming media types described
 through `itemSchema` (for example Server-Sent Events or JSON Lines), `QUERY`
