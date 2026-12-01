@@ -68,13 +68,12 @@ def generate_client(
                 schemas, operations, transport_module=layout.transport
             ),
             "errors.py": render_template(
-                TemplateName.ERRORS, models_module=layout.models
+                TemplateName.ERRORS, transport_module=layout.transport
             ),
             "transport.py": render_template(
                 TemplateName.TRANSPORT,
                 http_client=http_client,
                 errors_module=layout.errors,
-                models_module=layout.models,
             ),
             "serialization.py": render_serialization(read_security_schemes(spec)),
             "__init__.py": render_package_init(schemas, client_name, operations),
@@ -139,13 +138,12 @@ def generate_workspace(
 
     files = {
         f"{_SHARED}/errors.py": render_template(
-            TemplateName.ERRORS, models_module=f"{shared_module}.models"
+            TemplateName.ERRORS, transport_module=f"{shared_module}.transport"
         ),
         f"{_SHARED}/transport.py": render_template(
             TemplateName.TRANSPORT,
             http_client=http_client,
             errors_module=f"{shared_module}.errors",
-            models_module=f"{shared_module}.models",
         ),
         f"{_SHARED}/serialization.py": render_serialization(
             read_security_schemes(spec)

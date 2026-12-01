@@ -4,11 +4,13 @@ import inspect
 import json
 import sys
 from base64 import b64encode
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import date
 from email import policy
 from email.parser import BytesParser
 from types import SimpleNamespace
+from typing import get_type_hints
 from urllib.parse import parse_qs, unquote
 
 import httpx
@@ -617,6 +619,87 @@ def test_binary_response_validates_media_and_required_headers(tmp_path):
                         200, content=b"file", headers={"Content-Type": "text/plain"}
                     ),
                 )
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_transport_annotations_resolve_with_overlapping_schema_names(
+    tmp_path, workspace
+):
+    schemas = {
+        "Protocol": {"type": "string", "enum": ["http", "https"]},
+        "Mapping": {"type": "string", "enum": ["left", "right"]},
+        "AsyncIterator": {"type": "integer"},
+    }
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "tags": ["alpha"],
+                "parameters": [
+                    {
+                        "name": name,
+                        "in": "query",
+                        "required": True,
+                        "schema": {"$ref": f"#/components/schemas/{name}"},
+                    }
+                    for name in schemas
+                ],
+                "responses": {
+                    "200": {
+                        "headers": {"X-Count": {"schema": {"type": "integer"}}},
+                        "content": {"application/octet-stream": {}},
+                    }
+                },
+            }
+        },
+        "/other": {
+            "get": {"operationId": "other", "tags": ["beta"], "responses": {"204": {}}}
+        },
+    }
+    tags = ["alpha", "beta"] if workspace else []
+    with generated(tmp_path, paths, schemas, tags=tags) as package:
+        support = "ticket_api.shared" if workspace else "ticket_api"
+        transport = importlib.import_module(f"{support}.transport")
+        models = importlib.import_module(f"{support}.models")
+        assert models.HttpResponse is transport.HttpResponse is package.HttpResponse
+        assert (
+            get_type_hints(package.AsyncHttpClient.request)["return"]
+            is package.HttpResponse
+        )
+        stream_context = get_type_hints(package.AsyncHttpClient.stream)["return"]
+        assert (
+            get_type_hints(stream_context.__aenter__)["return"] is package.HttpResponse
+        )
+        assert (
+            get_type_hints(package.BinaryStream.__init__)["response"]
+            is package.HttpResponse
+        )
+        assert (
+            get_type_hints(package.ResponseValidationError.__init__)["response"]
+            is package.HttpResponse
+        )
+        assert get_type_hints(package.ApiError.__init__)["response"] == (
+            package.HttpResponse | None
+        )
+        client_name = "AlphaClient" if workspace else "TicketApiClient"
+        client = getattr(package, client_name)
+        assert get_type_hints(client.__init__)["headers"] == (Mapping[str, str] | None)
+        types = get_type_hints(client.run)
+        assert types["protocol"] is package.Protocol
+        assert types["mapping"] is package.Mapping
+        assert types["async_iterator"] is package.AsyncIterator
+        seen, result = invoke(
+            package,
+            lambda client: client.run("http", "left", 2),
+            lambda _: httpx.Response(200, content=b"wire", headers={"x-count": "3"}),
+            client_name=client_name,
+        )
+        assert result.body == b"wire" and result.x_count == 3
+        assert dict(seen[0].url.params) == {
+            "Protocol": "http",
+            "Mapping": "left",
+            "AsyncIterator": "2",
+        }
 
 
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])

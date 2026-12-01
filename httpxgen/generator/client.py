@@ -138,11 +138,11 @@ def _render_client_imports(
     ):
         typing_names.insert(0, "Any")
     typing_names.append("Self")
-    collection_names = ["Mapping"]
+    collection_names = ["Mapping as _Mapping"]
     if "Sequence[" in annotations:
         collection_names.append("Sequence")
     if any(_has_binary_success(operation) for operation in operations):
-        collection_names.append("AsyncIterator")
+        collection_names.append("AsyncIterator as _AsyncIterator")
         if "Any" not in typing_names:
             typing_names.insert(0, "Any")
     lines = [f"from collections.abc import {', '.join(sorted(collection_names))}"]

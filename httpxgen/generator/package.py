@@ -16,7 +16,6 @@ from httpxgen.generator.templates import TemplateName, render_template
 _RESERVED_NAMES = {
     "Annotated",
     "Any",
-    "AsyncIterator",
     "ApiError",
     "AsyncHttpClient",
     "ApiResponse",
@@ -31,8 +30,6 @@ _RESERVED_NAMES = {
     "HttpMethods",
     "HttpResponse",
     "Literal",
-    "Mapping",
-    "Protocol",
     "StrEnum",
     "TypeAdapter",
     "BinaryContent",

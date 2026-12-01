@@ -242,12 +242,8 @@ def _render_model_imports(
         lines.append("from base64 import b64decode, b64encode")
     if "json." in body:
         lines.append("import json")
-    if support_types:
-        lines.append("from collections.abc import AsyncIterator, Mapping")
     datetime_names = used_names(body, ("date", "datetime"))
     typing_names = used_names(body, ("Annotated", "Any", "ClassVar", "Literal", "Self"))
-    if support_types:
-        typing_names = sorted({*typing_names, "Any", "Protocol"})
     pydantic_names = used_names(
         body,
         (
@@ -280,8 +276,13 @@ def _render_model_imports(
         ]
         if used:
             lines.extend(["", *_render_import(f"from {module} import", used)])
+    transport_names = ["HttpResponse as HttpResponse"] if support_types else []
     if "BinaryStream" in body:
-        lines.extend(["", f"from {transport_module} import BinaryStream"])
+        transport_names.append("BinaryStream")
+    if transport_names:
+        if lines:
+            lines.append("")
+        lines.extend(_render_import(f"from {transport_module} import", transport_names))
     return "\n".join(lines)
 
 

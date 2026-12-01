@@ -26,7 +26,11 @@ def test_generate_client_produces_a_complete_package(generatable_spec):
     assert "class PaymentsClient" in files["client.py"]
     assert "class PaymentMethodType(StrEnum)" in files["models.py"]
     assert "class HttpMethods(StrEnum):" in files["models.py"]
-    assert "class HttpResponse(Protocol):" in files["models.py"]
+    assert (
+        "from payments.transport import HttpResponse as HttpResponse"
+        in files["models.py"]
+    )
+    assert "class HttpResponse(Protocol):" in files["transport.py"]
     assert "method=HttpMethods.POST" in files["client.py"]
     assert files["py.typed"] == ""
 
@@ -322,8 +326,11 @@ def test_generate_workspace_shares_support_modules_between_tag_packages(
     }
     assert "class ApiError(ClientError):" in files["shared/errors.py"]
     assert "class HttpMethods(StrEnum):" in files["shared/models.py"]
-    assert "class HttpResponse(Protocol):" in files["shared/models.py"]
-    assert "class HttpResponse" not in files["shared/transport.py"]
+    assert (
+        "from api.shared.transport import HttpResponse as HttpResponse"
+        in files["shared/models.py"]
+    )
+    assert "class HttpResponse(Protocol):" in files["shared/transport.py"]
     for tag in ("payments", "invoices"):
         assert "class HttpMethods" not in files[f"{tag}/models.py"]
         assert "class HttpResponse" not in files[f"{tag}/models.py"]

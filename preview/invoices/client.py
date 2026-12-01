@@ -3,7 +3,7 @@
 # ============================================================================
 
 
-from collections.abc import Mapping
+from collections.abc import Mapping as _Mapping
 from typing import Any, Self
 from uuid import UUID
 
@@ -40,8 +40,8 @@ class InvoicesClient:
         http_client: AsyncHttpClient,
         base_url: str,
         *,
-        headers: Mapping[str, str] | None = None,
-        credentials: Mapping[str, str | tuple[str, str]] | None = None,
+        headers: _Mapping[str, str] | None = None,
+        credentials: _Mapping[str, str | tuple[str, str]] | None = None,
         timeout: float = 30.0,
     ) -> None:
         self._client = http_client
