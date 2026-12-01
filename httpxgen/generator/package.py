@@ -9,14 +9,13 @@ from httpxgen.generator.operations import (
     Operation,
     query_model_name,
     query_parameters,
-    response_model_names,
+    response_type_names,
 )
 from httpxgen.generator.templates import TemplateName, render_template
 
 _RESERVED_NAMES = {
     "Annotated",
     "Any",
-    "AsyncIterator",
     "ApiError",
     "AsyncHttpClient",
     "ApiResponse",
@@ -31,8 +30,6 @@ _RESERVED_NAMES = {
     "HttpMethods",
     "HttpResponse",
     "Literal",
-    "Mapping",
-    "Protocol",
     "StrEnum",
     "TypeAdapter",
     "BinaryContent",
@@ -77,7 +74,7 @@ def validate_package_names(
         if query_parameters(operation)
     ]
     response_models = [
-        name for operation in operations for name in response_model_names(operation)
+        name for operation in operations for name in response_type_names(operation)
     ]
     generated_models = [*exported_models, *query_models, *response_models]
     _check_no_name_collisions(generated_models, client_name)
@@ -124,8 +121,8 @@ def validate_workspace_names(
             # Identify by route, not operationId: one operation carrying several
             # tags is generated per tag and must not look like a collision.
             route = f"{operation.method.upper()} {operation.path}"
-            for name in response_model_names(operation):
-                sources.setdefault(name, set()).add(f"response model of {route}")
+            for name in response_type_names(operation):
+                sources.setdefault(name, set()).add(f"response type of {route}")
             if query_parameters(operation):
                 sources.setdefault(query_model_name(operation), set()).add(
                     f"query model of {route}"
@@ -162,7 +159,7 @@ def render_package_init(
             *(
                 name
                 for operation in operations
-                for name in response_model_names(operation)
+                for name in response_type_names(operation)
             ),
         ]
     )

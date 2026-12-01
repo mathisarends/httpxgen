@@ -3,7 +3,7 @@
 # ============================================================================
 
 
-from collections.abc import Mapping
+from collections.abc import Mapping as _Mapping
 from typing import Any, Literal, Self
 from uuid import UUID
 
@@ -15,11 +15,13 @@ from preview.payments.models import (
     ChargeEvent,
     ChargePage,
     ChargeStatus,
+    CreateChargeError402,
     CreateChargeRequest,
     CreateChargeResult201,
     Customer,
     CustomerProfileRequest,
     CustomerProfileResponse,
+    GetCustomerError404,
     ImportCustomerProfileBody,
     ListChargesParams,
     PaymentMethod,
@@ -57,8 +59,8 @@ class PaymentsClient:
         http_client: AsyncHttpClient,
         base_url: str,
         *,
-        headers: Mapping[str, str] | None = None,
-        credentials: Mapping[str, str | tuple[str, str]] | None = None,
+        headers: _Mapping[str, str] | None = None,
+        credentials: _Mapping[str, str | tuple[str, str]] | None = None,
         timeout: float = 30.0,
     ) -> None:
         self._client = http_client
@@ -191,8 +193,12 @@ class PaymentsClient:
                 )
             elif response.status_code == 402:
                 match_response_media_type(response.headers, ('application/json',))
-                detail = ChargeError.model_validate(response.json())
-                raise ApiError(response.status_code, response.text, detail, response)
+                raise CreateChargeError402(
+                    402,
+                    response.text,
+                    ChargeError.model_validate(response.json()),
+                    response,
+                )
             else:
                 raise ApiError(response.status_code, response.text, response=response)
 
@@ -561,8 +567,12 @@ class PaymentsClient:
                 return Customer.model_validate(response.json())
             elif response.status_code == 404:
                 match_response_media_type(response.headers, ('application/json',))
-                detail = ApiErrorModel.model_validate(response.json())
-                raise ApiError(response.status_code, response.text, detail, response)
+                raise GetCustomerError404(
+                    404,
+                    response.text,
+                    ApiErrorModel.model_validate(response.json()),
+                    response,
+                )
             else:
                 raise ApiError(response.status_code, response.text, response=response)
 

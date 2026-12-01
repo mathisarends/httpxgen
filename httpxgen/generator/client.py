@@ -14,7 +14,7 @@ from httpxgen.generator.operations import (
     SecurityScheme,
     query_model_name,
     query_parameters,
-    response_model_names,
+    response_type_names,
     stream_result_name,
 )
 from httpxgen.generator.schema import ordered_schemas
@@ -83,7 +83,7 @@ def render_client(
             *(
                 name
                 for operation in operations
-                for name in response_model_names(operation)
+                for name in response_type_names(operation)
             ),
         ]
     )
@@ -138,19 +138,20 @@ def _render_client_imports(
     ):
         typing_names.insert(0, "Any")
     typing_names.append("Self")
-    collection_names = ["Mapping"]
+    collection_names = ["Mapping as _Mapping"]
     if "Sequence[" in annotations:
         collection_names.append("Sequence")
     if any(_has_binary_success(operation) for operation in operations):
-        collection_names.append("AsyncIterator")
+        collection_names.append("AsyncIterator as _AsyncIterator")
         if "Any" not in typing_names:
             typing_names.insert(0, "Any")
     lines = [f"from collections.abc import {', '.join(sorted(collection_names))}"]
     if any(_has_binary_success(operation) for operation in operations):
         lines.append("from contextlib import AsyncExitStack, asynccontextmanager")
-    datetime_names = used_names(annotations, ("date", "datetime"))
+    datetime_names = used_names(annotations, ("_date", "_datetime"))
     if datetime_names:
-        lines.append(f"from datetime import {', '.join(datetime_names)}")
+        names = ", ".join(f"{name[1:]} as {name}" for name in datetime_names)
+        lines.append(f"from datetime import {names}")
     lines.append(f"from typing import {', '.join(dict.fromkeys(typing_names))}")
     if "UUID" in annotations:
         lines.append("from uuid import UUID")
@@ -841,16 +842,27 @@ def _render_response_action(
     success: bool,
     result_type: str | None = None,
 ) -> list[str]:
-    result = _response_result(response, expression, indent, result_type=result_type)
     if success:
+        result = _response_result(response, expression, indent, result_type=result_type)
         action = "stream_result = " if streaming else "return "
         return [f"{indent}{action}{result}\n"]
+    if response.error_annotation is None:
+        status = "response.status_code"
+    else:
+        status = (
+            str(response.status)
+            if isinstance(response.status, int)
+            else "response.status_code"
+        )
+    nested = indent + "    "
+    result = _response_result(response, expression, nested)
     return [
-        f"{indent}detail = {result}\n",
-        _wrap(
-            "raise ApiError(response.status_code, response.text, detail, response)",
-            indent,
-        ),
+        f"{indent}raise {response.error_annotation or 'ApiError'}(\n",
+        f"{nested}{status},\n",
+        f"{nested}response.text,\n",
+        f"{nested}{result},\n",
+        f"{nested}response,\n",
+        f"{indent})\n",
     ]
 
 
