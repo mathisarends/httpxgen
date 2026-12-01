@@ -15,7 +15,7 @@ from httpxgen.generator.schema import (
         ({"$ref": "#/components/schemas/PaymentMethod"}, "PaymentMethod"),
         ({"type": "array", "items": {"type": "integer"}}, "list[int]"),
         ({"type": ["string", "null"]}, "str | None"),
-        ({"type": "string", "format": "date-time"}, "datetime"),
+        ({"type": "string", "format": "date-time"}, "_datetime"),
         ({"type": "string", "format": "uuid"}, "UUID"),
         ({"type": "string", "format": "byte"}, "ByteValue"),
         ({"type": "string", "format": "binary"}, "bytes"),

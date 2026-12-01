@@ -36,6 +36,7 @@ class Reference(OpenAPIModel):
 
 
 class APIHeader(OpenAPIModel):
+    required: bool = False
     schema_: dict[str, Any] = Field(default_factory=dict, alias="schema")
     content: dict[str, MediaType] = Field(default_factory=dict)
 

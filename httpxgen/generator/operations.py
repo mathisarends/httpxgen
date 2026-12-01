@@ -8,7 +8,9 @@ from httpxgen.generator.naming import (
     argument_identifier,
     class_name,
     enum_member,
+    field_identifier,
     identifier,
+    optional_annotation,
     query_identifier,
 )
 from httpxgen.generator.schema import is_object, schema_type, split_all_of
@@ -28,6 +30,7 @@ from httpxgen.openapi import (
 )
 
 NO_DEFAULT = object()
+_IGNORED_PARAMETER_HEADERS = {"accept", "authorization", "content-type"}
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,7 @@ class ResponseHeader:
     wire_name: str
     annotation: str
     is_array: bool = False
+    required: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,7 @@ class Response:
     contents: tuple[ResponseContent, ...] = ()
     headers: tuple[ResponseHeader, ...] = ()
     result_annotation: str | None = None
+    error_annotation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -253,6 +258,11 @@ def _read_parameters(
     resolved: dict[tuple[str, str], APIParameter] = {}
     for raw_value in values:
         value = _resolve_parameter(raw_value, spec)
+        if (
+            value.location == "header"
+            and value.name.lower() in _IGNORED_PARAMETER_HEADERS
+        ):
+            continue
         # Later operation parameters override path-level parameters.
         resolved[(value.name, value.location)] = value
 
@@ -286,12 +296,8 @@ def _read_parameters(
         annotation = schema_type(
             schema, spec.components.schemas, include_constraints=bool(value.content)
         )
-        if (
-            not required
-            and schema.get("default", NO_DEFAULT) is NO_DEFAULT
-            and "None" not in annotation
-        ):
-            annotation = f"{annotation} | None"
+        if not required and "default" not in schema:
+            annotation = optional_annotation(annotation)
         style = value.style or (
             "form" if value.location in {"query", "cookie"} else "simple"
         )
@@ -408,11 +414,11 @@ def _read_bodies(
             if kind == "binary"
             else schema_type(schema, spec.components.schemas)
         )
-        shape = schema
-        if "$ref" in schema:
-            name = _reference_name(schema["$ref"], "schemas")
-            shape = spec.components.schemas.get(name, schema)
-        _, shape = split_all_of(shape)
+        shape = (
+            _form_shape(schema, spec.components.schemas)
+            if kind in {"form", "multipart"}
+            else {}
+        )
         form_encodings = ()
         if kind == "form":
             if not is_object(shape):
@@ -451,16 +457,10 @@ def _read_bodies(
                         "style/explode combination"
                     )
                 content_type = encoding.get("contentType")
-                shape_field = field_schema
-                if "$ref" in shape_field:
-                    shape_field = spec.components.schemas.get(
-                        _reference_name(shape_field["$ref"], "schemas"), shape_field
-                    )
-                item_schema = shape_field.get("items", {})
-                if "$ref" in item_schema:
-                    item_schema = spec.components.schemas.get(
-                        _reference_name(item_schema["$ref"], "schemas"), item_schema
-                    )
+                shape_field = _schema_shape(field_schema, spec.components.schemas)
+                item_schema = _schema_shape(
+                    shape_field.get("items", {}), spec.components.schemas
+                )
                 structured = is_object(shape_field) or (
                     shape_field.get("type") == "array" and is_object(item_schema)
                 )
@@ -478,10 +478,7 @@ def _read_bodies(
                         )
                     )
                     for nested in shape_field.get("properties", {}).values():
-                        if "$ref" in nested:
-                            nested = spec.components.schemas.get(
-                                _reference_name(nested["$ref"], "schemas"), nested
-                            )
+                        nested = _schema_shape(nested, spec.components.schemas)
                         invalid_shape |= (
                             is_object(nested) or nested.get("type") == "array"
                         )
@@ -526,21 +523,25 @@ def _read_bodies(
             raise GenerationError(
                 f"multipart encoding names unknown properties: {sorted(unknown)}"
             )
-        for name, field in shape.get("properties", {}).items():
-            is_array = field.get("type") == "array"
-            item = field.get("items", {}) if is_array else field
-            is_file = item.get("format") == "binary"
+        multipart_properties = (
+            shape.get("properties", {}) if kind == "multipart" else {}
+        )
+        for name, field in multipart_properties.items():
+            field_shape = _schema_shape(field, spec.components.schemas)
+            is_array = field_shape.get("type") == "array"
+            item = field_shape.get("items", {}) if is_array else field
+            item_shape = (
+                _schema_shape(item, spec.components.schemas)
+                if is_array
+                else field_shape
+            )
+            is_file = item_shape.get("format") == "binary"
             encoding = encodings.get(name, {})
             unsupported = set(encoding) - {"contentType"}
             if unsupported:
                 raise GenerationError(
                     f"multipart field {name!r} has unsupported encoding options: "
                     f"{sorted(unsupported)}"
-                )
-            item_shape = item
-            if "$ref" in item:
-                item_shape = spec.components.schemas.get(
-                    _reference_name(item["$ref"], "schemas"), item
                 )
             content_type = encoding.get("contentType")
             structured = is_object(item_shape)
@@ -599,6 +600,38 @@ def _read_bodies(
     return tuple(result)
 
 
+def _schema_shape(
+    schema: Mapping[str, Any], schemas: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    reference = schema.get("$ref")
+    return (
+        _resolve_component_chain(reference, "schemas", schemas) if reference else schema
+    )
+
+
+def _form_shape(
+    schema: Mapping[str, Any],
+    schemas: Mapping[str, Any],
+    seen: frozenset[str] = frozenset(),
+) -> Mapping[str, Any]:
+    if reference := schema.get("$ref"):
+        if reference in seen:
+            raise GenerationError(f"cyclic form schema reference: {reference}")
+        target = _resolve_component(reference, "schemas", schemas)
+        return _form_shape(target, schemas, seen | {reference})
+    if not (parts := schema.get("allOf")):
+        return schema
+    properties = {}
+    required = set()
+    for part in parts:
+        shape = _form_shape(part, schemas, seen)
+        properties.update(shape.get("properties", {}))
+        required.update(shape.get("required", ()))
+    properties.update(schema.get("properties", {}))
+    required.update(schema.get("required", ()))
+    return {"type": "object", "properties": properties, "required": required}
+
+
 def _read_responses(
     values: Mapping[str, APIResponse | Reference],
     method: HttpMethod,
@@ -607,13 +640,34 @@ def _read_responses(
     spec: OpenAPISpec,
 ) -> tuple[Response, ...]:
     responses: list[Response] = []
+    statuses: set[int | str] = set()
+    default_can_succeed = not any(key.upper() == "2XX" for key in values)
     for status_text, raw_response in values.items():
+        if re.fullmatch(r"[1-5][0-9]{2}", status_text):
+            status: int | str = int(status_text)
+        elif re.fullmatch(r"[1-5][xX]{2}|default", status_text):
+            status = status_text.upper()
+        else:
+            raise GenerationError(
+                f"{method.upper()} {path} has invalid response status {status_text!r}"
+            )
+        if status in statuses:
+            raise GenerationError(
+                f"{method.upper()} {path} has duplicate response status {status_text!r}"
+            )
+        statuses.add(status)
         response = raw_response
         if isinstance(response, Reference):
             response = APIResponse.model_validate(
-                _resolve_component(response.ref, "responses", spec.components.responses)
+                _resolve_component_chain(
+                    response.ref, "responses", spec.components.responses
+                )
             )
-        success = _is_success_status(status_text)
+        success = (
+            200 <= status < 300
+            if isinstance(status, int)
+            else status == "2XX" or (status == "DEFAULT" and default_can_succeed)
+        )
         _reject_sequential_media(
             response.content, f"{method.upper()} {path} response {status_text}"
         )
@@ -642,15 +696,6 @@ def _read_responses(
         else:
             contents = ()
             media_type, kind, annotation = None, "empty", "None"
-        status: int | str = (
-            int(status_text) if status_text.isdigit() else status_text.upper()
-        )
-        if not status_text.isdigit() and not re.fullmatch(
-            r"[1-5Xx]{3}|default", status_text
-        ):
-            raise GenerationError(
-                f"{method.upper()} {path} has invalid response status {status_text!r}"
-            )
         responses.append(
             Response(
                 status=status,
@@ -664,6 +709,11 @@ def _read_responses(
                 result_annotation=(
                     f"{class_name(operation_name)}Result{status_text.upper()}"
                     if headers
+                    else None
+                ),
+                error_annotation=(
+                    f"{class_name(operation_name)}Error{status_text.upper()}"
+                    if not success or status == "DEFAULT"
                     else None
                 ),
             )
@@ -684,14 +734,15 @@ def _read_response_headers(
         header = raw_header
         if isinstance(header, Reference):
             header = APIHeader.model_validate(
-                _resolve_component(header.ref, "headers", spec.components.headers)
+                _resolve_component_chain(header.ref, "headers", spec.components.headers)
             )
         if header.content:
             raise GenerationError(
                 f"{method.upper()} {path} response header {wire_name!r} uses "
                 "unsupported content encoding"
             )
-        if is_object(header.schema_):
+        shape = _schema_shape(header.schema_, spec.components.schemas)
+        if is_object(shape):
             raise GenerationError(
                 f"{method.upper()} {path} response header {wire_name!r} has an "
                 "unsupported object schema"
@@ -701,7 +752,8 @@ def _read_response_headers(
                 name=_header_identifier(wire_name),
                 wire_name=wire_name,
                 annotation=schema_type(header.schema_, spec.components.schemas),
-                is_array=_response_header_is_array(header.schema_, spec),
+                is_array=_response_header_is_array(shape),
+                required=header.required,
             )
         )
     names = [header.name for header in headers]
@@ -712,16 +764,7 @@ def _read_response_headers(
     return tuple(headers)
 
 
-def _response_header_is_array(schema: Mapping[str, Any], spec: OpenAPISpec) -> bool:
-    seen: set[str] = set()
-    while "$ref" in schema:
-        reference = schema["$ref"]
-        if reference in seen:
-            raise GenerationError(
-                f"cyclic response header schema reference: {reference}"
-            )
-        seen.add(reference)
-        schema = _resolve_component(reference, "schemas", spec.components.schemas)
+def _response_header_is_array(schema: Mapping[str, Any]) -> bool:
     raw_type = schema.get("type")
     return raw_type == "array" or (
         isinstance(raw_type, list) and set(raw_type) == {"array", "null"}
@@ -730,14 +773,18 @@ def _response_header_is_array(schema: Mapping[str, Any], spec: OpenAPISpec) -> b
 
 def _header_identifier(value: str) -> str:
     separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
-    return identifier(separated.lower())
+    return field_identifier(separated.lower())
 
 
-def response_model_names(operation: Operation) -> list[str]:
+def response_type_names(operation: Operation) -> list[str]:
     return [
         name
         for response in operation.responses
-        for name in (response.result_annotation, stream_result_name(response))
+        for name in (
+            response.result_annotation,
+            stream_result_name(response),
+            response.error_annotation,
+        )
         if name is not None
     ]
 
@@ -753,10 +800,6 @@ def stream_result_name(response: Response) -> str | None:
     ):
         return f"{response.result_annotation}Stream"
     return None
-
-
-def _is_success_status(value: str) -> bool:
-    return (value.isdigit() and 200 <= int(value) < 300) or value.upper() == "2XX"
 
 
 def _response_sort_key(response: Response) -> tuple[int, str]:
@@ -782,7 +825,9 @@ def _response_model(
 
 def _reject_sequential_media(content: Mapping[str, MediaType], context: str) -> None:
     streamed = sorted(
-        media_type for media_type, media in content.items() if media.item_schema
+        media_type
+        for media_type, media in content.items()
+        if media.item_schema is not None
     )
     if streamed:
         raise GenerationError(
@@ -867,6 +912,19 @@ def _resolve_component(
         return values[name]
     except KeyError as error:
         raise GenerationError(f"unresolved reference: {reference}") from error
+
+
+def _resolve_component_chain(
+    reference: str, section: str, values: Mapping[str, dict[str, Any]]
+) -> dict[str, Any]:
+    seen: set[str] = set()
+    while reference not in seen:
+        seen.add(reference)
+        target = _resolve_component(reference, section, values)
+        if "$ref" not in target:
+            return target
+        reference = target["$ref"]
+    raise GenerationError(f"cyclic {section} reference: {reference}")
 
 
 def _reference_name(reference: str, section: str) -> str:
