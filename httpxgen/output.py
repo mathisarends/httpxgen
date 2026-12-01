@@ -5,6 +5,7 @@ from httpxgen.generator import GenerationError, generate_client, generate_worksp
 from httpxgen.generator.build import HttpClientBackend
 from httpxgen.generator.templates import GENERATED_HEADER
 from httpxgen.openapi import OpenAPISpec
+from httpxgen.selection import filter_operations_by_tags
 
 _PRESERVE_IF_UNMANAGED = {"__init__.py", "py.typed"}
 _GENERATED_HEADER_BYTES = GENERATED_HEADER.encode("ascii")
@@ -27,10 +28,11 @@ def write_client(
     check: bool = False,
 ) -> list[Path]:
     name = package_dir.name if package_name is None else package_name
+    tags = tuple(dict.fromkeys(tags))
     if client_name is not None and len(tags) > 1:
         raise GenerationError(
-            "client_name cannot be used with multi-tag generation; client names "
-            "are derived from tags"
+            "--client-name (client_name) cannot be used with multi-tag generation; "
+            "client names are derived from tags"
         )
     rendered = (
         generate_workspace(
@@ -42,7 +44,9 @@ def write_client(
         )
         if len(tags) > 1
         else generate_client(
-            spec,
+            filter_operations_by_tags(spec, tags, schema_tags=schema_tags)
+            if tags or schema_tags
+            else spec,
             name,
             client_name=client_name,
             http_client=http_client,

@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from httpxgen.generator.errors import GenerationError
-from httpxgen.generator.operations import resolve_path_item
+from httpxgen.generator.operations import referenced_security_schemes, resolve_path_item
 from httpxgen.openapi import (
     APIOperation,
     Components,
@@ -22,7 +22,7 @@ def filter_operations_by_tags(
     schema_tags: Sequence[str] = (),
 ) -> OpenAPISpec:
     requested = tuple(dict.fromkeys(tags))
-    if not requested:
+    if not requested and not schema_tags:
         return spec.model_copy(deep=True)
 
     spec = spec.model_copy(
@@ -44,9 +44,18 @@ def filter_operations_by_tags(
             f"Available operation tags: {available_text}"
         )
 
+    if not requested:
+        return spec.model_copy(deep=True)
+
     selected_paths = paths_with_tags(spec, requested)
     schema_paths = paths_with_tags(spec, (*requested, *schema_only))
     retained = _referenced_components(spec, schema_paths)
+    required_schemes = referenced_security_schemes(spec, selected_paths.values())
+    retained["securitySchemes"] = {
+        name: scheme
+        for name, scheme in spec.components.security_schemes.items()
+        if name in required_schemes
+    }
     selected_paths, retained = _canonicalize_schema_names(selected_paths, retained)
     components = Components.model_validate(retained)
     return spec.model_copy(
@@ -129,11 +138,15 @@ def _referenced_components(
         section: {
             name: value
             for name, value in values.items()
-            if section == "securitySchemes" or (section, name) in referenced
+            if (section, name) in referenced
         }
         for section, values in components.items()
         if isinstance(values, dict)
     }
+
+
+def referenced_schema_names(spec: OpenAPISpec, paths: dict[str, PathItem]) -> set[str]:
+    return set(_referenced_components(spec, paths).get("schemas", {}))
 
 
 def _component_references(value: Any, kind: str = "document") -> set[tuple[str, str]]:

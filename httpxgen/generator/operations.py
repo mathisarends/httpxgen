@@ -1,5 +1,5 @@
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +14,7 @@ from httpxgen.generator.naming import (
 from httpxgen.generator.schema import is_object, schema_type, split_all_of
 from httpxgen.openapi import (
     APIHeader,
+    APIOperation,
     APIParameter,
     APIResponse,
     HttpMethod,
@@ -159,10 +160,7 @@ def read_operations(spec: OpenAPISpec) -> tuple[Operation, ...]:
             )
             if body is not None and body.kind == "multipart":
                 _validate_multipart_fields(path, parameters, body.multipart_fields)
-            security_source = (
-                spec.security if operation.security is None else operation.security
-            )
-            requirements = tuple(tuple(item) for item in security_source)
+            requirements = _security_requirements(spec, operation)
             unknown = sorted(
                 {name for requirement in requirements for name in requirement}
                 - {scheme.name for scheme in schemes}
@@ -880,9 +878,33 @@ def _reference_name(reference: str, section: str) -> str:
     return reference.removeprefix(prefix).replace("~1", "/").replace("~0", "~")
 
 
+def _security_requirements(
+    spec: OpenAPISpec, operation: APIOperation
+) -> tuple[tuple[str, ...], ...]:
+    source = spec.security if operation.security is None else operation.security
+    return tuple(tuple(item) for item in source)
+
+
+def referenced_security_schemes(
+    spec: OpenAPISpec, paths: Iterable[PathItem]
+) -> set[str]:
+    return {
+        name
+        for item in paths
+        for path_item in (resolve_path_item(item, spec),)
+        for method in HttpMethod
+        if (operation := get_operation(path_item, method)) is not None
+        for requirement in _security_requirements(spec, operation)
+        for name in requirement
+    }
+
+
 def read_security_schemes(spec: OpenAPISpec) -> tuple[SecurityScheme, ...]:
     result: list[SecurityScheme] = []
+    required = referenced_security_schemes(spec, spec.paths.values())
     for name, raw in spec.components.security_schemes.items():
+        if name not in required:
+            continue
         kind = raw.get("type")
         if kind == "apiKey":
             location = raw.get("in")

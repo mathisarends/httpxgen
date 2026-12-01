@@ -31,7 +31,11 @@ from httpxgen.generator.templates import (
     render_template,
 )
 from httpxgen.openapi import OpenAPISpec
-from httpxgen.selection import filter_operations_by_tags, paths_with_tags
+from httpxgen.selection import (
+    filter_operations_by_tags,
+    paths_with_tags,
+    referenced_schema_names,
+)
 
 _SHARED = "shared"
 type HttpClientBackend = Literal["protocol", "httpx", "httpx2"]
@@ -177,8 +181,7 @@ def generate_workspace(
 def _schema_owners(spec: OpenAPISpec, tags: Sequence[str]) -> dict[str, str | None]:
     """Map every schema to the single tag using it, or None when it is shared."""
     reachable = {
-        tag: set(filter_operations_by_tags(spec, [tag]).components.schemas)
-        for tag in tags
+        tag: referenced_schema_names(spec, paths_with_tags(spec, [tag])) for tag in tags
     }
     counts = Counter(name for names in reachable.values() for name in names)
     owners = {
