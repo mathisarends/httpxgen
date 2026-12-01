@@ -1,7 +1,11 @@
 import pytest
 
 from httpxgen.generator import GenerationError
-from httpxgen.generator.models import exported_model_names, render_models
+from httpxgen.generator.models import (
+    _forward_annotation,
+    exported_model_names,
+    render_models,
+)
 from httpxgen.generator.operations import Operation, Parameter, Response
 from httpxgen.openapi import HttpMethod
 
@@ -23,6 +27,19 @@ def test_render_models_handles_an_api_without_component_schemas():
         "TRACE",
     ]
     assert namespace["HttpResponse"].aread.__annotations__["return"] is bytes
+
+
+def test_forward_annotations_only_quote_identifiers_in_type_expressions():
+    pending = {"Record", "Other"}
+    assert (
+        _forward_annotation('Literal["Record", "Other"]', pending)
+        == 'Literal["Record", "Other"]'
+    )
+    assert _forward_annotation("RecordId | int", pending) == "RecordId | int"
+    assert (
+        _forward_annotation("dict[str, list[Record | Other]]", pending)
+        == '"dict[str, list[Record | Other]]"'
+    )
 
 
 def test_render_models_generates_enums_aliases_and_constrained_models():
