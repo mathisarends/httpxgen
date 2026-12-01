@@ -7,6 +7,7 @@ from httpxgen.generator.naming import (
     class_name,
     enum_member,
     field_identifier,
+    optional_annotation,
     string_literal,
     used_names,
 )
@@ -193,7 +194,7 @@ def _render_response_model(response: Response) -> str:
         f"    body: {response.annotation}",
     ]
     fields.extend(
-        f"    {header.name}: {_optional(header.annotation)} = None"
+        f"    {header.name}: {optional_annotation(header.annotation)} = None"
         for header in response.headers
     )
     block = f"class {response.result_annotation}(BaseModel):\n" + "\n".join(fields)
@@ -207,12 +208,8 @@ def _render_response_model(response: Response) -> str:
     return block
 
 
-def _optional(annotation: str) -> str:
-    return annotation if "None" in annotation else f"{annotation} | None"
-
-
 def _render_query_field(parameter: Parameter) -> str:
-    has_default = parameter.default is not NO_DEFAULT
+    has_default = not parameter.required and parameter.default is not NO_DEFAULT
     default_source = (
         parameter.default_source or repr(parameter.default)
         if has_default

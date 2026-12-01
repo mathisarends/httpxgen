@@ -9,6 +9,7 @@ from httpxgen.generator.naming import (
     class_name,
     enum_member,
     identifier,
+    optional_annotation,
     query_identifier,
 )
 from httpxgen.generator.schema import is_object, schema_type, split_all_of
@@ -28,6 +29,7 @@ from httpxgen.openapi import (
 )
 
 NO_DEFAULT = object()
+_IGNORED_PARAMETER_HEADERS = {"accept", "authorization", "content-type"}
 
 
 @dataclass(frozen=True)
@@ -253,6 +255,11 @@ def _read_parameters(
     resolved: dict[tuple[str, str], APIParameter] = {}
     for raw_value in values:
         value = _resolve_parameter(raw_value, spec)
+        if (
+            value.location == "header"
+            and value.name.lower() in _IGNORED_PARAMETER_HEADERS
+        ):
+            continue
         # Later operation parameters override path-level parameters.
         resolved[(value.name, value.location)] = value
 
@@ -286,12 +293,8 @@ def _read_parameters(
         annotation = schema_type(
             schema, spec.components.schemas, include_constraints=bool(value.content)
         )
-        if (
-            not required
-            and schema.get("default", NO_DEFAULT) is NO_DEFAULT
-            and "None" not in annotation
-        ):
-            annotation = f"{annotation} | None"
+        if not required and "default" not in schema:
+            annotation = optional_annotation(annotation)
         style = value.style or (
             "form" if value.location in {"query", "cookie"} else "simple"
         )

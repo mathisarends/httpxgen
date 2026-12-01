@@ -48,7 +48,14 @@ _RESERVED_NAMES = {
     "date",
     "datetime",
 }
-_CLIENT_METHODS = {"__init__", "__new__", "aclose", "__aenter__", "__aexit__"}
+_CLIENT_MEMBERS = {
+    "aclose",
+    "_client",
+    "_headers",
+    "_credentials",
+    "_base_url",
+    "_timeout",
+}
 _LINE_LENGTH = 88
 
 
@@ -87,13 +94,14 @@ def validate_package_names(
         )
     }
     method_conflicts = sorted(
-        (_CLIENT_METHODS | companions).intersection(
-            operation.name for operation in operations
-        )
+        operation.name
+        for operation in operations
+        if operation.name in _CLIENT_MEMBERS | companions
+        or (operation.name.startswith("__") and operation.name.endswith("__"))
     )
     if method_conflicts:
         raise GenerationError(
-            "operationId values conflict with generated client methods: "
+            "operationId values conflict with generated client methods or attributes: "
             + ", ".join(method_conflicts)
         )
 

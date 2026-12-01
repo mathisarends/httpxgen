@@ -1,3 +1,4 @@
+import ast
 import json
 import keyword
 import re
@@ -46,6 +47,17 @@ def query_identifier(value: str) -> str:
 
 
 _OPERATION_LOCALS = {
+    "int",
+    "str",
+    "bool",
+    "bytes",
+    "float",
+    "dict",
+    "list",
+    "tuple",
+    "set",
+    "object",
+    "isinstance",
     "path",
     "params",
     "query",
@@ -81,6 +93,7 @@ _OPERATION_LOCALS = {
     "serialize_json_body",
     "serialize_json_parameter",
     "upload_file_part",
+    "set_cookie_header",
 }
 
 
@@ -91,6 +104,32 @@ def enum_member(value: str) -> str:
 
 def string_literal(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def optional_annotation(annotation: str) -> str:
+    if "None" in annotation and _has_null_type(ast.parse(annotation, mode="eval").body):
+        return annotation
+    return f"{annotation} | None"
+
+
+def _has_null_type(node: ast.expr) -> bool:
+    match node:
+        case ast.Constant(value=None):
+            return True
+        case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+            return _has_null_type(left) or _has_null_type(right)
+        case ast.Subscript(
+            value=ast.Name(id="Annotated"), slice=ast.Tuple(elts=[type_, *_])
+        ):
+            return _has_null_type(type_)
+        case ast.Subscript(value=ast.Name(id="Literal"), slice=slice_):
+            values = slice_.elts if isinstance(slice_, ast.Tuple) else [slice_]
+            return any(
+                isinstance(value, ast.Constant) and value.value is None
+                for value in values
+            )
+        case _:
+            return False
 
 
 def used_names(source: str, candidates: Sequence[str]) -> list[str]:

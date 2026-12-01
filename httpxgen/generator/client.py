@@ -468,9 +468,11 @@ def _normalized_media_type(media_type: str) -> str:
 
 
 def _parameter_default(parameter: Parameter) -> str:
+    if parameter.required:
+        return ""
     if parameter.default is not NO_DEFAULT:
         return f" = {parameter.default_source or repr(parameter.default)}"
-    return "" if parameter.required else " = None"
+    return " = None"
 
 
 def _render_path(operation: Operation) -> str:

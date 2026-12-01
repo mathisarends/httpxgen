@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from httpxgen.generator.errors import GenerationError
-from httpxgen.generator.naming import class_name, string_literal
+from httpxgen.generator.naming import class_name, optional_annotation, string_literal
 from httpxgen.references import reference_values
 
 
@@ -58,9 +58,7 @@ def _schema_type(
         if "oneOf" in schema and not schema.get("discriminator"):
             adapters = ", ".join(variant_types)
             annotation = f"Annotated[{annotation}, _one_of({adapters})]"
-        if schema.get("nullable") is True and "None" not in annotation:
-            annotation += " | None"
-        return annotation
+        return optional_annotation(annotation) if schema.get("nullable") else annotation
     if "const" in schema:
         if "enum" in schema and not any(
             _json_equal(schema["const"], item) for item in schema["enum"]

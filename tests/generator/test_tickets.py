@@ -18,6 +18,137 @@ from httpxgen.generator.normalize import normalize_inline_schemas
 from httpxgen.selection import filter_operations_by_tags
 
 
+def test_required_parameter_defaults_and_builtin_names(tmp_path):
+    integer = {"type": "integer"}
+    json_integer = {"application/json": {"schema": integer}}
+    raw = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "parameters": [
+                    {
+                        "name": name,
+                        "in": "query",
+                        "required": required,
+                        "schema": schema,
+                    }
+                    for name, required, schema in [
+                        ("count", True, {**integer, "default": 1}),
+                        ("page", True, integer),
+                        ("int", True, integer),
+                        ("limit", False, {**integer, "default": 25}),
+                    ]
+                ],
+                "requestBody": {"required": True, "content": json_integer},
+                "responses": {"200": {"content": json_integer}},
+            }
+        },
+        "/optional": {
+            "get": {
+                "operationId": "getOptional",
+                "parameters": [{"name": "int", "in": "query", "schema": integer}],
+                "responses": {"200": {"content": json_integer}},
+            }
+        },
+    }
+    with generated(tmp_path, raw) as package:
+        with pytest.raises(TypeError, match="count"):
+            invoke(package, lambda client: client.run(page=2, int_arg=7, body=8))
+        seen, result = invoke(
+            package,
+            lambda client: client.run(3, 2, 7, 8),
+            lambda _: httpx.Response(200, json=99),
+        )
+        assert dict(seen[0].url.params) == {
+            "count": "3",
+            "page": "2",
+            "int": "7",
+            "limit": "25",
+        }
+        assert seen[0].content == b"8"
+        assert result == 99
+        for value in (None, 42):
+            seen, result = invoke(
+                package,
+                lambda client, value=value: client.get_optional(int_arg=value),
+                lambda _: httpx.Response(200, json=99),
+            )
+            assert seen[0].url.params.get("int") == (
+                str(value) if value is not None else None
+            )
+            assert result == 99
+
+
+def test_optional_parameters_with_none_in_names_or_literals_and_ignored_headers(
+    tmp_path,
+):
+    string = {"type": "string"}
+    paths = {
+        "/run": {
+            "parameters": [
+                {"name": "Accept", "in": "header", "required": True, "schema": string}
+            ],
+            "post": {
+                "operationId": "run",
+                "parameters": [
+                    {
+                        "name": "named",
+                        "in": "query",
+                        "schema": {"$ref": "#/components/schemas/NoneSuch"},
+                    },
+                    {"name": "literal", "in": "query", "schema": {"enum": ["None"]}},
+                    *(
+                        {
+                            "name": name,
+                            "in": "header",
+                            "required": True,
+                            "schema": string,
+                        }
+                        for name in ("AUTHORIZATION", "content-type", "x-custom")
+                    ),
+                ],
+                "requestBody": {
+                    "required": True,
+                    "content": {"application/json": {"schema": string}},
+                },
+                "responses": {
+                    "200": {"content": {"application/json": {"schema": string}}}
+                },
+            },
+        }
+    }
+    with generated(
+        tmp_path,
+        paths,
+        components={
+            "schemas": {"NoneSuch": string},
+            "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+        },
+        security=[{"bearer": []}],
+    ) as package:
+        for query in ({}, {"named": "name", "literal": "None"}):
+            seen, _ = invoke(
+                package,
+                lambda client, query=query: client.run(
+                    x_custom="custom", body="data", **query
+                ),
+                lambda _: httpx.Response(200, json="data"),
+                credentials={"bearer": "secret"},
+            )
+            assert dict(seen[0].url.params) == query
+            assert seen[0].headers["x-custom"] == "custom"
+            assert seen[0].headers["accept"] == "application/json"
+            assert seen[0].headers["content-type"] == "application/json"
+            assert seen[0].headers["authorization"] == "Bearer secret"
+
+
+@pytest.mark.parametrize("name", ["_client", "_headers", "__slots__"])
+def test_operation_id_cannot_shadow_client_members(tmp_path, name):
+    paths = {"/run": {"get": {"operationId": name, "responses": {"204": {}}}}}
+    with pytest.raises(GenerationError, match=name), generated(tmp_path, paths):
+        pytest.fail("Expected a generation error")
+
+
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
 @pytest.mark.parametrize("workspace", [False, True])
 def test_043_nested_byte_fields_round_trip_as_base64(tmp_path, version, workspace):
