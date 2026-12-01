@@ -13,25 +13,5 @@ class HttpMethods(StrEnum):
     TRACE = "TRACE"
 
 
-class HttpResponse(Protocol):
-    @property
-    def status_code(self) -> int: ...
-
-    @property
-    def headers(self) -> Mapping[str, str]: ...
-
-    @property
-    def text(self) -> str: ...
-
-    @property
-    def content(self) -> bytes: ...
-
-    def json(self) -> Any: ...
-
-    def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]: ...
-
-    async def aread(self) -> bytes: ...
-
-
 {% endif %}
 {{ body }}

@@ -89,7 +89,11 @@ def test_generated_client_serializes_parameters_security_and_typed_errors(tmp_pa
         assert request.headers["Authorization"] == "Bearer secret"
         if len(seen) == 1:
             return httpx.Response(200, json={"id": "a/b", "new_field": 1})
-        return httpx.Response(404, json={"message": "gone"})
+        return httpx.Response(
+            404,
+            json={"message": "gone"},
+            headers={"Content-Type": "application/problem+json"},
+        )
 
     sys.path.insert(0, str(tmp_path))
     try:
@@ -112,6 +116,7 @@ def test_generated_client_serializes_parameters_security_and_typed_errors(tmp_pa
                     "a/b", tag=["one", "two"], filter={"state": "active"}
                 )
             except package.ApiError as error:
+                assert type(error) is package.GetItemError404
                 assert error.status_code == 404
                 assert error.parsed_body.message == "gone"
             else:

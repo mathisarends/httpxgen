@@ -1,12 +1,16 @@
 import asyncio
 import importlib
+import inspect
 import json
 import sys
 from base64 import b64encode
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import date
 from email import policy
 from email.parser import BytesParser
+from types import SimpleNamespace
+from typing import get_type_hints
 from urllib.parse import parse_qs, unquote
 
 import httpx
@@ -147,6 +151,874 @@ def test_operation_id_cannot_shadow_client_members(tmp_path, name):
     paths = {"/run": {"get": {"operationId": name, "responses": {"204": {}}}}}
     with pytest.raises(GenerationError, match=name), generated(tmp_path, paths):
         pytest.fail("Expected a generation error")
+
+
+def test_optional_multipart_with_inherited_and_referenced_files(tmp_path):
+    def ref(name):
+        return {"$ref": f"#/components/schemas/{name}"}
+
+    blob = {"type": "string", "format": "binary"}
+    schemas = {
+        "Blob": blob,
+        "Alias": ref("Blob"),
+        "Uploads": {"type": "array", "items": ref("Alias")},
+        "Base": {
+            "type": "object",
+            "required": ["main-file"],
+            "properties": {"main-file": ref("Alias")},
+        },
+        "Upload": {
+            "allOf": [
+                ref("Base"),
+                {
+                    "type": "object",
+                    "properties": {
+                        "note": {"type": "string"},
+                        "copies": ref("Uploads"),
+                        "inline": blob,
+                    },
+                },
+            ]
+        },
+    }
+    paths = {
+        "/upload": {
+            "post": {
+                "operationId": "upload",
+                "requestBody": {
+                    "content": {
+                        "multipart/form-data": {
+                            "schema": ref("Upload"),
+                            "encoding": {
+                                "main-file": {"contentType": "application/x-upload"}
+                            },
+                        }
+                    }
+                },
+                "responses": {"200": {"content": {"application/octet-stream": {}}}},
+            }
+        }
+    }
+
+    def respond(_):
+        return httpx.Response(
+            200, content=b"reply", headers={"Content-Type": "application/octet-stream"}
+        )
+
+    with generated(tmp_path, paths, schemas) as package:
+        seen, result = invoke(package, lambda client: client.upload(), respond)
+        assert seen[0].content == b""
+        assert "content-type" not in seen[0].headers
+        assert result == b"reply"
+        for values in ({"note": "missing"}, {"main_file": "invalid"}):
+            with pytest.raises(package.RequestValidationError):
+                invoke(
+                    package,
+                    lambda client, values=values: client.upload(**values),
+                    lambda _: pytest.fail(
+                        "invalid multipart request reached transport"
+                    ),
+                )
+
+        async def stream(client):
+            async with client.stream_upload(
+                main_file=package.UploadFile(b"\xffmain", filename="main.bin"),
+                note="plain",
+                copies=[b"one", b"two"],
+                inline=b"inline",
+            ) as response:
+                return b"".join([chunk async for chunk in response.iter_bytes()])
+
+        seen, result = invoke(package, stream, respond)
+        request = seen[0]
+        msg = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: "
+            + request.headers["content-type"].encode()
+            + b"\r\n\r\n"
+            + request.content
+        )
+        parts = list(msg.iter_parts())
+        assert [part.get_content_disposition() for part in parts] == ["form-data"] * 5
+        assert [
+            part.get_param("name", header="content-disposition") for part in parts
+        ] == ["main-file", "note", "copies", "copies", "inline"]
+        assert [part.get_filename() for part in parts] == [
+            "main.bin",
+            None,
+            "upload",
+            "upload",
+            "upload",
+        ]
+        assert parts[0].get_content_type() == "application/x-upload"
+        assert [part.get_payload(decode=True) for part in parts] == [
+            b"\xffmain",
+            b"plain",
+            b"one",
+            b"two",
+            b"inline",
+        ]
+        assert result == b"reply"
+
+
+def test_form_validates_mappings_and_mutated_models_before_transport(tmp_path):
+    schema = {
+        "type": "object",
+        "required": ["item-id"],
+        "properties": {"item-id": {"type": "integer"}},
+    }
+    paths = {
+        "/submit": {
+            "post": {
+                "operationId": "submit",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/x-www-form-urlencoded": {
+                            "schema": {"$ref": "#/components/schemas/Form"}
+                        },
+                    },
+                },
+                "responses": {"204": {}},
+            }
+        }
+    }
+    with generated(tmp_path, paths, {"Form": schema}) as package:
+        mutated = package.Form.model_validate({"item-id": 42})
+        mutated.item_id = "wrong"
+        for body in ({}, mutated):
+            with pytest.raises(package.RequestValidationError):
+                invoke(
+                    package,
+                    lambda client, body=body: client.submit(body),
+                    lambda _: pytest.fail("invalid form reached transport"),
+                )
+        seen, _ = invoke(package, lambda client: client.submit({"item-id": "42"}))
+        assert seen[0].content == b"item-id=42"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_json_omission_in_nested_typed_extras(tmp_path, partial):
+    ref = {"$ref": "#/components/schemas/Value"}
+    schemas = {
+        "Value": {
+            "type": "object",
+            "properties": {
+                "note": {"type": "string"},
+                "nullable": {"type": ["string", "null"]},
+                "keep": {"type": "integer", "default": 5},
+            },
+        },
+        "Bag": {
+            "type": "object",
+            "additionalProperties": {"type": "array", "items": ref},
+        },
+    }
+    media = "application/merge-patch+json" if partial else "application/json"
+    paths = {
+        "/send": {
+            "post": {
+                "operationId": "send",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        media: {"schema": {"$ref": "#/components/schemas/Bag"}}
+                    },
+                },
+                "responses": {"204": {}},
+            }
+        }
+    }
+    with generated(tmp_path, paths, schemas) as package:
+        seen, _ = invoke(
+            package, lambda client: client.send({"entry": [{}, {"nullable": None}]})
+        )
+        defaults = {} if partial else {"keep": 5}
+        assert json.loads(seen[0].content) == {
+            "entry": [defaults, {**defaults, "nullable": None}]
+        }
+
+
+def test_response_references_and_status_precedence_after_tag_selection(tmp_path):
+    integer = {"content": {"application/json": {"schema": {"type": "integer"}}}}
+    text = {"content": {"application/json": {"schema": {"type": "string"}}}}
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "tags": ["api"],
+                "responses": {
+                    "default": text,
+                    "2xx": text,
+                    "200": {"$ref": "#/components/responses/Alias"},
+                },
+            }
+        },
+        "/default": {
+            "get": {
+                "operationId": "fallback",
+                "tags": ["api"],
+                "responses": {
+                    "default": integer,
+                },
+            }
+        },
+    }
+    with generated(
+        tmp_path,
+        paths,
+        tags=["api"],
+        components={
+            "responses": {
+                "Alias": {"$ref": "#/components/responses/Real"},
+                "Real": integer,
+            }
+        },
+    ) as package:
+        client = package.TicketApiClient
+        assert inspect.signature(client.run).return_annotation == (int | str)
+        assert inspect.signature(client.fallback).return_annotation is int
+        for status, value in ((200, 123), (220, "range")):
+            _, result = invoke(
+                package,
+                lambda client: client.run(),
+                lambda _, status=status, value=value: httpx.Response(
+                    status, json=value
+                ),
+            )
+            assert result == value
+        with pytest.raises(package.ApiError) as error:
+            invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(404, json="default"),
+            )
+        assert error.value.detail == "default"
+        _, result = invoke(
+            package,
+            lambda client: client.fallback(),
+            lambda _: httpx.Response(201, json=7),
+        )
+        assert result == 7
+        with pytest.raises(package.ApiError) as error:
+            invoke(
+                package,
+                lambda client: client.fallback(),
+                lambda _: httpx.Response(500, json=9),
+            )
+        assert type(error.value) is package.FallbackErrorDEFAULT
+        assert error.value.detail == 9
+
+
+@pytest.mark.parametrize("key", ["24X", "XXX", "099", "600", "2000"])
+def test_invalid_response_status_names_route_and_key(tmp_path, key):
+    paths = {"/run": {"get": {"operationId": "run", "responses": {"204": {}, key: {}}}}}
+    with (
+        pytest.raises(GenerationError, match=rf"GET /run.*{key!r}"),
+        generated(tmp_path, paths),
+    ):
+        pytest.fail("Expected a generation error")
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_response_reference_chain_reports_missing_target_or_cycle(tmp_path, cycle):
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "200": {"$ref": "#/components/responses/Alias"},
+                },
+            }
+        }
+    }
+    target = "Alias" if cycle else "Missing"
+    with (
+        pytest.raises(
+            GenerationError, match="cyclic responses reference" if cycle else "Missing"
+        ),
+        generated(
+            tmp_path,
+            paths,
+            components={
+                "responses": {"Alias": {"$ref": f"#/components/responses/{target}"}}
+            },
+        ),
+    ):
+        pytest.fail("Expected a generation error")
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_json_null_validates_payload_and_response_media(tmp_path, binary):
+    content = {"application/json": {"schema": {"type": "null"}}}
+    if binary:
+        content["application/octet-stream"] = {}
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {"200": {"content": content}, "204": {}},
+            }
+        }
+    }
+
+    with generated(tmp_path, paths) as package:
+        for status, body, headers in (
+            (200, b"null", {"Content-Type": " Application/JSON ; charset=utf-8 "}),
+            (204, b"", {"Content-Type": "text/plain"}),
+        ):
+            _, result = invoke(
+                package,
+                lambda client: client.run(),
+                lambda _, status=status, body=body, headers=headers: httpx.Response(
+                    status, content=body, headers=headers
+                ),
+            )
+            assert result is None
+        for body, media in (
+            (b'"wrong"', "application/json"),
+            (b"", "application/json"),
+            (b"{", "application/json"),
+            (b"null", "text/html"),
+        ):
+            with pytest.raises(package.ResponseValidationError) as error:
+                invoke(
+                    package,
+                    lambda client: client.run(),
+                    lambda _, body=body, media=media: httpx.Response(
+                        200, content=body, headers={"Content-Type": media}
+                    ),
+                )
+            assert error.value.status_code == 200
+        if binary:
+            with pytest.raises(package.ResponseValidationError, match="Content-Type"):
+                invoke(
+                    package,
+                    lambda client: client.run(),
+                    lambda _: httpx.Response(200, content=b"null"),
+                )
+        else:
+            _, result = invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(200, content=b"null"),
+            )
+            assert result is None
+
+
+def test_documented_error_media_retain_typed_required_headers(tmp_path):
+    count = {"required": True, "schema": {"type": "integer"}}
+    problem = {
+        "type": "object",
+        "properties": {"code": {"type": "string"}, "message": {"type": "string"}},
+    }
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "204": {"headers": {"X-Count": count}},
+                    "400": {
+                        "headers": {
+                            "X-Count": count,
+                            "_trace": {"schema": {"type": "integer"}},
+                        },
+                        "content": {
+                            "application/json": {"schema": problem},
+                            "text/plain": {},
+                        },
+                    },
+                },
+            }
+        }
+    }
+    with generated(tmp_path, paths) as package:
+
+        class FakeTransport:
+            async def request(self, **kwargs):
+                return SimpleNamespace(status_code=204, headers={"x-count": "2"})
+
+        client = package.TicketApiClient(FakeTransport(), "https://example.test")
+        assert asyncio.run(client.run()).x_count == 2
+        for media, body in (
+            ("application/json", b'{"message":"bad","code":"x"}'),
+            ("text/plain", b"bad"),
+        ):
+            headers = {"Content-Type": media, "x-count": "7", "_trace": "42"}
+            with pytest.raises(package.ApiError) as error:
+                invoke(
+                    package,
+                    lambda client: client.run(),
+                    lambda _, headers=headers, body=body: httpx.Response(
+                        400, headers=headers, content=body
+                    ),
+                )
+            detail = error.value.detail
+            assert type(detail) is package.RunResult400
+            assert detail.x_count == 7 and detail.field_trace == 42
+            assert error.value.raw_body == body.decode()
+            assert error.value.response.status_code == 400
+            if media == "application/json":
+                assert error.value.message == "bad" and error.value.code == "x"
+            else:
+                assert detail.body == "bad"
+        with pytest.raises(
+            package.ResponseValidationError, match="missing required response header"
+        ):
+            invoke(package, lambda client: client.run(), lambda _: httpx.Response(204))
+        with pytest.raises(package.ResponseValidationError, match="valid integer"):
+            invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(400, text="bad", headers={"x-count": "bad"}),
+            )
+
+
+def test_binary_response_validates_media_and_required_headers(tmp_path):
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "200": {
+                        "headers": {
+                            "X-Count": {"required": True, "schema": {"type": "integer"}}
+                        },
+                        "content": {"application/octet-stream": {}},
+                    }
+                },
+            }
+        }
+    }
+    with generated(tmp_path, paths) as package:
+
+        async def stream(client):
+            async with client.stream_run() as result:
+                return result.x_count, result.body.media_type
+
+        for action in (lambda client: client.run(), stream):
+            _, result = invoke(
+                package,
+                action,
+                lambda _: httpx.Response(
+                    200, content=b"file", headers={"x-count": "3"}
+                ),
+            )
+            assert result == (3, "application/octet-stream") or (
+                result.x_count,
+                result.body,
+            ) == (3, b"file")
+            with pytest.raises(
+                package.ResponseValidationError,
+                match="missing required response header",
+            ):
+                invoke(package, action, lambda _: httpx.Response(200, content=b"file"))
+            with pytest.raises(package.ResponseValidationError, match="Content-Type"):
+                invoke(
+                    package,
+                    action,
+                    lambda _: httpx.Response(
+                        200, content=b"file", headers={"Content-Type": "text/plain"}
+                    ),
+                )
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_transport_annotations_resolve_with_overlapping_schema_names(
+    tmp_path, workspace
+):
+    schemas = {
+        "Protocol": {"type": "string", "enum": ["http", "https"]},
+        "Mapping": {"type": "string", "enum": ["left", "right"]},
+        "AsyncIterator": {"type": "integer"},
+    }
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "tags": ["alpha"],
+                "parameters": [
+                    {
+                        "name": name,
+                        "in": "query",
+                        "required": True,
+                        "schema": {"$ref": f"#/components/schemas/{name}"},
+                    }
+                    for name in schemas
+                ],
+                "responses": {
+                    "200": {
+                        "headers": {"X-Count": {"schema": {"type": "integer"}}},
+                        "content": {"application/octet-stream": {}},
+                    }
+                },
+            }
+        },
+        "/other": {
+            "get": {"operationId": "other", "tags": ["beta"], "responses": {"204": {}}}
+        },
+    }
+    tags = ["alpha", "beta"] if workspace else []
+    with generated(tmp_path, paths, schemas, tags=tags) as package:
+        support = "ticket_api.shared" if workspace else "ticket_api"
+        transport = importlib.import_module(f"{support}.transport")
+        models = importlib.import_module(f"{support}.models")
+        assert models.HttpResponse is transport.HttpResponse is package.HttpResponse
+        assert (
+            get_type_hints(package.AsyncHttpClient.request)["return"]
+            is package.HttpResponse
+        )
+        stream_context = get_type_hints(package.AsyncHttpClient.stream)["return"]
+        assert (
+            get_type_hints(stream_context.__aenter__)["return"] is package.HttpResponse
+        )
+        assert (
+            get_type_hints(package.BinaryStream.__init__)["response"]
+            is package.HttpResponse
+        )
+        assert (
+            get_type_hints(package.ResponseValidationError.__init__)["response"]
+            is package.HttpResponse
+        )
+        assert get_type_hints(package.ApiError.__init__)["response"] == (
+            package.HttpResponse | None
+        )
+        client_name = "AlphaClient" if workspace else "TicketApiClient"
+        client = getattr(package, client_name)
+        assert get_type_hints(client.__init__)["headers"] == (Mapping[str, str] | None)
+        types = get_type_hints(client.run)
+        assert types["protocol"] is package.Protocol
+        assert types["mapping"] is package.Mapping
+        assert types["async_iterator"] is package.AsyncIterator
+        seen, result = invoke(
+            package,
+            lambda client: client.run("http", "left", 2),
+            lambda _: httpx.Response(200, content=b"wire", headers={"x-count": "3"}),
+            client_name=client_name,
+        )
+        assert result.body == b"wire" and result.x_count == 3
+        assert dict(seen[0].url.params) == {
+            "Protocol": "http",
+            "Mapping": "left",
+            "AsyncIterator": "2",
+        }
+
+
+@pytest.mark.parametrize("representation", ["inline", "component", "typed-map"])
+@pytest.mark.parametrize("example", ["all-of", "closed", "required-extra", "size"])
+def test_object_constraints_on_requests_and_responses(
+    tmp_path, representation, example
+):
+    ref = {"$ref": "#/components/schemas/Base"}
+    base = {
+        "type": "object",
+        "required": ["id"],
+        "properties": {"id": {"type": "integer"}},
+    }
+    cases = {
+        "all-of": (
+            {
+                "allOf": [
+                    ref,
+                    {"type": "object", "properties": {"label": {"type": "string"}}},
+                ]
+            },
+            {"id": 4, "label": "ok"},
+            [7, {}, {"id": "bad"}],
+        ),
+        "closed": ({"type": "object", "additionalProperties": False}, {}, [{"x": 1}]),
+        "required-extra": (
+            {
+                "type": "object",
+                "required": ["must"],
+                "additionalProperties": {"type": "integer"},
+            },
+            {"must": 7},
+            [{}, {"must": "bad"}],
+        ),
+        "size": (
+            {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 2,
+                "properties": {
+                    "item-id": {"type": "integer"},
+                    "optional": {"type": "integer"},
+                },
+            },
+            {"item-id": 3, "extra": 4},
+            [{}, {"item-id": 3, "extra": 4, "one-more": 5}],
+        ),
+    }
+    shape, valid, invalid = cases[example]
+    schemas = {"Base": base} if example == "all-of" else {}
+    if representation == "component":
+        schemas["Payload"] = shape
+        shape = {"$ref": "#/components/schemas/Payload"}
+    elif representation == "typed-map":
+        shape = {"type": "object", "additionalProperties": shape}
+        valid = {"entry": valid}
+        invalid = [{"entry": item} for item in invalid]
+    media = {"application/json": {"schema": shape}}
+    paths = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "requestBody": {"required": True, "content": media},
+                "responses": {"200": {"content": media}},
+            }
+        }
+    }
+    with generated(tmp_path, paths, schemas) as package:
+        seen, _ = invoke(
+            package,
+            lambda client: client.run(valid),
+            lambda _: httpx.Response(200, json=valid),
+        )
+        assert json.loads(seen[0].content) == valid
+        for value in invalid:
+            with pytest.raises(package.RequestValidationError):
+                invoke(
+                    package,
+                    lambda client, value=value: client.run(value),
+                    lambda _: pytest.fail("invalid object reached transport"),
+                )
+            with pytest.raises(package.ResponseValidationError):
+                invoke(
+                    package,
+                    lambda client: client.run(valid),
+                    lambda _, value=value: httpx.Response(200, json=value),
+                )
+
+
+def test_all_of_preserves_closed_base_and_inline_size_constraints(tmp_path):
+    base = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"id": {"type": "integer"}},
+    }
+    derived = {
+        "allOf": [
+            {"$ref": "#/components/schemas/Base"},
+            {"type": "object", "minProperties": 1},
+        ]
+    }
+    with generated(tmp_path, {}, {"Base": base, "Derived": derived}) as package:
+        assert package.Derived.model_validate({"id": 1}).id == 1
+        for value in ({}, {"id": 1, "unexpected": True}):
+            with pytest.raises(ValueError):
+                package.Derived.model_validate(value)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_recursive_directional_models_omit_only_excluded_wire_keys(tmp_path, reverse):
+    ref_a = {"$ref": "#/components/schemas/A"}
+    schemas = {
+        "A": {
+            "type": "object",
+            "required": ["server-stamp", "secret-key", "label"],
+            "properties": {
+                "b": {"$ref": "#/components/schemas/B"},
+                "server-stamp": {"type": "integer", "readOnly": True},
+                "secret-key": {"type": "string", "writeOnly": True},
+                "label": {"type": "string"},
+            },
+        },
+        "B": {"type": "object", "required": ["a"], "properties": {"a": ref_a}},
+    }
+    if reverse:
+        schemas = dict(reversed(schemas.items()))
+    media = {"application/json": {"schema": ref_a}}
+    paths = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "requestBody": {"required": True, "content": media},
+                "responses": {"200": {"content": media}},
+            }
+        }
+    }
+    request_leaf = {"label": "leaf", "secret-key": "nested"}
+    response_leaf = {"label": "leaf", "server-stamp": 12}
+    request = {
+        "label": "root",
+        "secret-key": "x",
+        "extra": 7,
+        "b": {"a": request_leaf | {"server_stamp": 99}},
+        "server-stamp": 42,
+    }
+    response = {
+        "label": "root",
+        "server-stamp": 11,
+        "extra": 8,
+        "b": {"a": response_leaf | {"secret_key": "nested"}},
+        "secret-key": "x",
+    }
+    with generated(tmp_path, paths, schemas) as package:
+        seen, result = invoke(
+            package,
+            lambda client: client.run(request),
+            lambda _: httpx.Response(200, json=response),
+        )
+        assert package.ARequest.model_fields["b"].annotation is package.BRequest
+        assert get_type_hints(package.BRequest)["a"] is package.ARequest
+        assert json.loads(seen[0].content) == {
+            "label": "root",
+            "secret-key": "x",
+            "extra": 7,
+            "b": {"a": request_leaf},
+        }
+        assert (
+            type(result.b) is package.BResponse
+            and type(result.b.a) is package.AResponse
+        )
+        assert result.model_dump(by_alias=True, exclude_unset=True) == {
+            "label": "root",
+            "server-stamp": 11,
+            "extra": 8,
+            "b": {"a": response_leaf},
+        }
+        with pytest.raises(package.RequestValidationError):
+            invoke(
+                package,
+                lambda client: client.run(
+                    request | {"b": {"a": {"label": "missing secret"}}}
+                ),
+            )
+        with pytest.raises(package.ResponseValidationError):
+            invoke(
+                package,
+                lambda client: client.run(request),
+                lambda _: httpx.Response(
+                    200, json=response | {"b": {"a": {"label": "missing stamp"}}}
+                ),
+            )
+
+
+def test_directional_schema_processing_preserves_literal_data(tmp_path):
+    literal = {
+        "properties": {"label": "ok"},
+        "required": ["missing"],
+        "readOnly": True,
+        "writeOnly": True,
+        "$ref": "#/components/schemas/Missing",
+    }
+    ref = {"$ref": "#/components/schemas/Row"}
+    media = {"application/json": {"schema": ref}}
+    paths = {
+        "/run": {
+            "post": {
+                "operationId": "run",
+                "requestBody": {"required": True, "content": media},
+                "responses": {"204": {}},
+            }
+        }
+    }
+    schemas = {
+        "Row": {
+            "type": "object",
+            "properties": {
+                "stamp": {"type": "integer", "readOnly": True},
+                "metadata": {"type": "object", "default": literal, "example": literal},
+            },
+        },
+        "Value": {"const": literal, "enum": [literal], "example": literal},
+    }
+    spec = OpenAPISpec.model_validate(
+        {"openapi": "3.1.0", "paths": paths, "components": {"schemas": schemas}}
+    )
+    normalized = normalize_inline_schemas(spec).components.schemas
+    metadata = normalized["RowRequest"]["properties"]["metadata"]
+    assert metadata["default"] == metadata["example"] == literal
+    assert normalized["Value"] == schemas["Value"]
+    with generated(tmp_path, paths, {"Row": schemas["Row"]}) as package:
+        seen, _ = invoke(package, lambda client: client.run({}))
+        assert json.loads(seen[0].content) == {"metadata": literal}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("explicit", [None, "const", "enum"])
+def test_discriminator_keeps_every_alias_for_a_variant(tmp_path, reverse, explicit):
+    mapping = {"dog": "Dog", "hound": "#/components/schemas/Dog", "cat": "Cat"}
+    if reverse:
+        mapping = dict(reversed(mapping.items()))
+    schemas = {
+        name: {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {"kind": {"type": "string"}},
+        }
+        for name in ("Dog", "Cat")
+    }
+    if explicit:
+        schemas["Dog"]["properties"]["kind"][explicit] = (
+            "dog" if explicit == "const" else ["dog", "other"]
+        )
+    schemas["Pet"] = {
+        "oneOf": [
+            {"$ref": "#/components/schemas/Dog"},
+            {"$ref": "#/components/schemas/Cat"},
+        ],
+        "discriminator": {"propertyName": "kind", "mapping": mapping},
+    }
+    media = {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}
+    paths = {
+        "/pet": {
+            "get": {"operationId": "pet", "responses": {"200": {"content": media}}}
+        }
+    }
+    if explicit:
+        with (
+            pytest.raises(GenerationError, match=r"'hound' conflicts with Dog[.]kind"),
+            generated(tmp_path, paths, schemas),
+        ):
+            pytest.fail("Expected a generation error")
+        return
+    with generated(tmp_path, paths, schemas) as package:
+        for value in ("dog", "hound"):
+            data = {"kind": value}
+            direct = package.Dog.model_validate(data)
+            assert direct.model_dump(mode="json") == data
+            _, result = invoke(
+                package,
+                lambda client: client.pet(),
+                lambda _, data=data: httpx.Response(200, json=data),
+            )
+            assert type(result) is package.Dog
+            assert result.model_dump(mode="json") == data
+
+
+def test_date_and_datetime_annotations_survive_matching_field_names(tmp_path):
+    schema = {
+        "type": "object",
+        "properties": {
+            "date": {"type": "string", "format": "date"},
+            "datetime": {"type": "string", "format": "date-time"},
+        },
+    }
+    media = {"application/json": {"schema": {"$ref": "#/components/schemas/Time"}}}
+    paths = {
+        "/time": {
+            "get": {"operationId": "getTime", "responses": {"200": {"content": media}}}
+        }
+    }
+    with generated(tmp_path, paths, {"Time": schema}) as package:
+        assert package.Time().date is None and package.Time().datetime is None
+        values = {"date": "2024-01-03", "datetime": "2024-01-03T12:00:00Z"}
+        direct = package.Time.model_validate(values)
+        assert direct.date == date(2024, 1, 3)
+        assert direct.datetime.isoformat() == "2024-01-03T12:00:00+00:00"
+        _, result = invoke(
+            package,
+            lambda client: client.get_time(),
+            lambda _: httpx.Response(200, json=values),
+        )
+        assert result == direct
+        with pytest.raises(package.ResponseValidationError):
+            invoke(
+                package,
+                lambda client: client.get_time(),
+                lambda _: httpx.Response(200, json=values | {"date": "wrong"}),
+            )
 
 
 @pytest.mark.parametrize("version", ["3.0.3", "3.1.0"])
@@ -2416,8 +3288,6 @@ def generated(
             **spec_options,
         }
     )
-    if len(tags) == 1:
-        spec = filter_operations_by_tags(spec, tags)
     write_client(
         spec=spec,
         package_dir=tmp_path / "ticket_api",

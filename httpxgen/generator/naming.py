@@ -58,6 +58,7 @@ _OPERATION_LOCALS = {
     "set",
     "object",
     "isinstance",
+    "any",
     "path",
     "params",
     "query",
@@ -94,6 +95,8 @@ _OPERATION_LOCALS = {
     "serialize_json_parameter",
     "upload_file_part",
     "set_cookie_header",
+    "match_response_media_type",
+    "read_response_header",
 }
 
 
