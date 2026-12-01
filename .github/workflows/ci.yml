@@ -38,11 +38,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-groups
 
-      - name: Regenerate the preview client
-        run: bash scripts/generate-preview.sh
-
       - name: Fail if the checked-in preview is stale
-        run: git diff --exit-code -- preview
+        run: bash scripts/generate-preview.sh --check
 
   test:
     runs-on: ubuntu-latest

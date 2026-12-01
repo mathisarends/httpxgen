@@ -7,4 +7,5 @@ cd "$root"
 uv run httpxgen specs/api.yml preview \
   --package-name preview \
   --tag payments \
-  --tag invoices
+  --tag invoices \
+  "$@"
