@@ -116,6 +116,7 @@ def test_generated_client_serializes_parameters_security_and_typed_errors(tmp_pa
                     "a/b", tag=["one", "two"], filter={"state": "active"}
                 )
             except package.ApiError as error:
+                assert type(error) is package.GetItemError404
                 assert error.status_code == 404
                 assert error.parsed_body.message == "gone"
             else:

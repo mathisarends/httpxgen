@@ -392,6 +392,10 @@ original `cause`, including failures during binary iteration.
 and `ApiError` exposes a parsed `detail` plus convenient `code` and `message`
 properties. `body` and `parsed_body` remain compatibility aliases for
 `raw_body` and `detail`.
+For documented error responses, the package exports a subclass of `ApiError`
+named after the operation and status, such as `GetCustomerError404`. Catch that
+subclass to access a statically typed `detail`. A default response uses the
+`ErrorDEFAULT` suffix, as in `GetInvoiceErrorDEFAULT`.
 When an error declares headers, `detail` retains its typed result wrapper and
 header fields; `code`/`message` read its typed payload. Arbitrary user payloads
 with a property named `body` are not unwrapped.
@@ -628,6 +632,10 @@ nullable or union bases fail generation with an unsupported-composition error.
 Required object keys without declared property schemas retain presence checks
 and their additional-property validation, including inherited and directional
 models. Their values remain unconstrained when additional properties are allowed.
+
+Directional models omit known `readOnly` keys from requests and `writeOnly` keys
+from responses, including when input uses the generated Python field name.
+Unrelated extra properties follow the schema's usual extra-property policy.
 
 OpenAPI 3.2 documents are accepted with the same feature set as 3.1, plus
 reusable `components.mediaTypes` references. Streaming media types described

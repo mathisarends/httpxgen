@@ -4,7 +4,11 @@ from typing import Any
 from httpxgen.generator.errors import GenerationError
 from httpxgen.generator.naming import class_name
 from httpxgen.generator.operations import resolve_path_item
-from httpxgen.generator.schema import is_object
+from httpxgen.generator.schema import (
+    EXCLUDED_PROPERTIES,
+    is_object,
+    schema_dependencies,
+)
 from httpxgen.openapi import HttpMethod, OpenAPISpec
 from httpxgen.references import (
     REFERENCE_KINDS,
@@ -286,9 +290,11 @@ def _normalize_discriminators(schemas: dict[str, dict[str, Any]]) -> None:
         if not variants or not property_name:
             continue
         mapping = discriminator.get("mapping", {})
-        values_by_reference = {
-            _mapping_reference(reference): value for value, reference in mapping.items()
-        }
+        values_by_reference: dict[str, list[str]] = {}
+        for value, reference in mapping.items():
+            values_by_reference.setdefault(_mapping_reference(reference), []).append(
+                value
+            )
         for variant in variants:
             reference = variant.get("$ref") if isinstance(variant, dict) else None
             if not isinstance(reference, str) or not reference.startswith(prefix):
@@ -299,7 +305,7 @@ def _normalize_discriminators(schemas: dict[str, dict[str, Any]]) -> None:
             component = schemas.get(component_name)
             if component is None:
                 continue
-            value = values_by_reference.get(reference, component_name)
+            values = values_by_reference.get(reference, [component_name])
             target = component
             if component.get("allOf"):
                 inline_parts = [
@@ -318,13 +324,18 @@ def _normalize_discriminators(schemas: dict[str, dict[str, Any]]) -> None:
                 if "enum" in field
                 else None
             )
-            if declared_values is not None and value not in declared_values:
-                raise GenerationError(
-                    f"discriminator value {value!r} conflicts with "
-                    f"{component_name}.{property_name}"
-                )
             if declared_values is None:
-                field["const"] = value
+                if len(values) == 1:
+                    field["const"] = values[0]
+                else:
+                    field["enum"] = sorted(values)
+            else:
+                for value in values:
+                    if value not in declared_values:
+                        raise GenerationError(
+                            f"discriminator value {value!r} conflicts with "
+                            f"{component_name}.{property_name}"
+                        )
             required = target.setdefault("required", [])
             if property_name not in required:
                 required.append(property_name)
@@ -618,40 +629,30 @@ def _split_directional_schemas(document: dict[str, Any]) -> None:
     schemas: dict[str, dict[str, Any]] = components.get("schemas", {})
     originals = deepcopy(schemas)
     prefix = "#/components/schemas/"
-    needs_cache: dict[tuple[str, str], bool] = {}
     variants: dict[tuple[str, str], str] = {}
+    excluded_keywords = {"request": "readOnly", "response": "writeOnly"}
+    affected: dict[str, set[str]] = {mode: set() for mode in excluded_keywords}
+    dependents: dict[str, set[str]] = {}
+    for name, schema in originals.items():
+        for dependency in schema_dependencies(schema):
+            dependents.setdefault(dependency, set()).add(name)
+        for node, kind in openapi_nodes(schema, "schema"):
+            if kind == "schema":
+                for mode, keyword in excluded_keywords.items():
+                    if node.get(keyword) is True:
+                        affected[mode].add(name)
+    for names in affected.values():
+        pending = list(names)
+        while pending:
+            for name in dependents.get(pending.pop(), ()):
+                if name not in names:
+                    names.add(name)
+                    pending.append(name)
 
     def reference_name(reference: str) -> str | None:
         if not reference.startswith(prefix):
             return None
         return reference.removeprefix(prefix).replace("~1", "/").replace("~0", "~")
-
-    def needs_variant(name: str, mode: str, seen: frozenset[str] = frozenset()) -> bool:
-        key = name, mode
-        if key in needs_cache:
-            return needs_cache[key]
-        if name in seen or name not in originals:
-            return False
-        excluded = "readOnly" if mode == "request" else "writeOnly"
-
-        def inspect(value: Any) -> bool:
-            if isinstance(value, dict):
-                if value.get(excluded) is True:
-                    return True
-                reference = value.get("$ref")
-                target = (
-                    reference_name(reference) if isinstance(reference, str) else None
-                )
-                if target and needs_variant(target, mode, seen | {name}):
-                    return True
-                return any(inspect(item) for item in value.values())
-            if isinstance(value, list):
-                return any(inspect(item) for item in value)
-            return False
-
-        result = inspect(originals[name])
-        needs_cache[key] = result
-        return result
 
     def variant_name(name: str, mode: str) -> str:
         key = name, mode
@@ -661,50 +662,59 @@ def _split_directional_schemas(document: dict[str, Any]) -> None:
         if candidate in schemas:
             raise GenerationError(f"directional schema name collision: {candidate}")
         variants[key] = candidate
-        schemas[candidate] = {}
         schemas[candidate] = transform(originals[name], mode)
         return candidate
 
+    def directional_reference(reference: str, mode: str) -> str:
+        target = reference_name(reference)
+        if target is None or target not in affected[mode]:
+            return reference
+        encoded = variant_name(target, mode).replace("~", "~0").replace("/", "~1")
+        return f"{prefix}{encoded}"
+
+    def excluded_property(schema: Any, keyword: str) -> bool:
+        seen: set[str] = set()
+        while isinstance(schema, dict):
+            if schema.get(keyword) is True:
+                return True
+            reference = schema.get("$ref")
+            if not isinstance(reference, str) or reference in seen:
+                break
+            seen.add(reference)
+            schema = originals.get(reference_name(reference))
+        return False
+
     def transform(value: Any, mode: str) -> Any:
-        if isinstance(value, list):
-            return [transform(item, mode) for item in value]
-        if not isinstance(value, dict):
-            return value
-        reference = value.get("$ref")
-        target = reference_name(reference) if isinstance(reference, str) else None
-        if target and needs_variant(target, mode):
-            rewritten = dict(value)
-            rewritten["$ref"] = f"{prefix}{variant_name(target, mode)}"
-            return rewritten
-        result = {key: transform(item, mode) for key, item in value.items()}
-        properties = value.get("properties")
-        if isinstance(properties, dict):
-            excluded = "readOnly" if mode == "request" else "writeOnly"
-            kept = {
-                name: transform(schema, mode)
-                for name, schema in properties.items()
-                if schema.get(excluded) is not True
-            }
-            result["properties"] = kept
-            if isinstance(value.get("required"), list):
-                result["required"] = [
+        result = deepcopy(value)
+        keyword = excluded_keywords[mode]
+        for node, kind in openapi_nodes(result, "schema"):
+            if kind == "discriminator" and isinstance(
+                mapping := node.get("mapping"), dict
+            ):
+                for key, reference in mapping.items():
+                    if isinstance(reference, str):
+                        normalized = _mapping_reference(reference)
+                        rewritten = directional_reference(normalized, mode)
+                        if rewritten != normalized:
+                            mapping[key] = rewritten
+            if kind != "schema":
+                continue
+            if isinstance(reference := node.get("$ref"), str):
+                node["$ref"] = directional_reference(reference, mode)
+            if isinstance(properties := node.get("properties"), dict):
+                excluded = [
                     name
-                    for name in value["required"]
-                    if name not in properties or name in kept
+                    for name, schema in properties.items()
+                    if excluded_property(schema, keyword)
                 ]
-        discriminator = result.get("discriminator")
-        if isinstance(discriminator, dict) and isinstance(
-            discriminator.get("mapping"), dict
-        ):
-            discriminator["mapping"] = {
-                key: (
-                    f"{prefix}{variant_name(target, mode)}"
-                    if (target := reference_name(reference))
-                    and needs_variant(target, mode)
-                    else reference
-                )
-                for key, reference in discriminator["mapping"].items()
-            }
+                if excluded:
+                    node[EXCLUDED_PROPERTIES] = excluded
+                    for name in excluded:
+                        del properties[name]
+                    if isinstance(required := node.get("required"), list):
+                        node["required"] = [
+                            name for name in required if name not in excluded
+                        ]
         return result
 
     def transform_content(container: dict[str, Any], mode: str) -> None:

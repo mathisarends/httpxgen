@@ -3,7 +3,7 @@
 # ============================================================================
 
 
-from datetime import datetime
+from datetime import datetime as _datetime
 from enum import StrEnum
 from typing import Any
 
@@ -35,7 +35,7 @@ class BaseEntity(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     id: str
-    created_at: datetime
+    created_at: _datetime
 
 
 class Money(BaseModel):

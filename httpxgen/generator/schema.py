@@ -5,6 +5,8 @@ from httpxgen.generator.errors import GenerationError
 from httpxgen.generator.naming import class_name, optional_annotation, string_literal
 from httpxgen.references import reference_values
 
+EXCLUDED_PROPERTIES = "x-httpxgen-excluded-properties"
+
 
 def schema_type(
     schema: Mapping[str, Any],
@@ -98,6 +100,8 @@ def split_all_of(
             bases.append(schema_type(item))
         merged["properties"].update(item.get("properties", {}))
         merged["required"].extend(item.get("required", []))
+        if excluded := item.get(EXCLUDED_PROPERTIES):
+            merged.setdefault(EXCLUDED_PROPERTIES, []).extend(excluded)
         policy = _merge_additional_properties(
             merged.get("additionalProperties", True),
             item.get("additionalProperties", True),
@@ -257,8 +261,8 @@ def _plain_type(
 
 def _string_type(schema: Mapping[str, Any]) -> str:
     return {
-        "date": "date",
-        "date-time": "datetime",
+        "date": "_date",
+        "date-time": "_datetime",
         "uuid": "UUID",
         "binary": "bytes",
         "byte": "ByteValue",
