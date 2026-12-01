@@ -14,7 +14,7 @@ from httpxgen.generator.operations import (
     SecurityScheme,
     query_model_name,
     query_parameters,
-    response_model_names,
+    response_type_names,
     stream_result_name,
 )
 from httpxgen.generator.schema import ordered_schemas
@@ -83,7 +83,7 @@ def render_client(
             *(
                 name
                 for operation in operations
-                for name in response_model_names(operation)
+                for name in response_type_names(operation)
             ),
         ]
     )
@@ -138,19 +138,20 @@ def _render_client_imports(
     ):
         typing_names.insert(0, "Any")
     typing_names.append("Self")
-    collection_names = ["Mapping"]
+    collection_names = ["Mapping as _Mapping"]
     if "Sequence[" in annotations:
         collection_names.append("Sequence")
     if any(_has_binary_success(operation) for operation in operations):
-        collection_names.append("AsyncIterator")
+        collection_names.append("AsyncIterator as _AsyncIterator")
         if "Any" not in typing_names:
             typing_names.insert(0, "Any")
     lines = [f"from collections.abc import {', '.join(sorted(collection_names))}"]
     if any(_has_binary_success(operation) for operation in operations):
         lines.append("from contextlib import AsyncExitStack, asynccontextmanager")
-    datetime_names = used_names(annotations, ("date", "datetime"))
+    datetime_names = used_names(annotations, ("_date", "_datetime"))
     if datetime_names:
-        lines.append(f"from datetime import {', '.join(datetime_names)}")
+        names = ", ".join(f"{name[1:]} as {name}" for name in datetime_names)
+        lines.append(f"from datetime import {names}")
     lines.append(f"from typing import {', '.join(dict.fromkeys(typing_names))}")
     if "UUID" in annotations:
         lines.append("from uuid import UUID")
@@ -178,6 +179,12 @@ def _render_client_imports(
         _serialization_helpers(operations)
     )
     transport_names = ["AsyncHttpClient"]
+    if any(
+        _response_contents(response) for op in operations for response in op.responses
+    ):
+        transport_names.append("match_response_media_type")
+    if any(response.headers for op in operations for response in op.responses):
+        transport_names.append("read_response_header")
     if any(_has_binary_success(operation) for operation in operations):
         transport_names.append("BinaryStream")
     if any(
@@ -346,7 +353,7 @@ def _render_operation(operation: Operation) -> str:
         context["forwarded_arguments"] = "".join(
             f"            {name}={name},\n" for name in forwarded
         )
-        stream_handling = _render_stream_response_handling(operation.responses)
+        stream_handling = _render_response_handling(operation.responses, streaming=True)
         nonbinary = [
             response.result_annotation or content.annotation
             for response in operation.responses
@@ -400,77 +407,16 @@ def _has_binary_success(operation: Operation) -> bool:
     )
 
 
-def _render_stream_response_handling(responses: Sequence[Response]) -> str:
-    lines = ["        stream_result: Any = None\n"]
-    successes = [response for response in responses if response.success]
-    for index, response in enumerate(successes):
-        condition = _response_condition(response.status)
-        if index:
-            condition = "el" + condition
-        lines.append(f"        {condition}:\n")
-        contents = _response_contents(response)
-        if not contents:
-            result = _response_result(response, "None", " " * 12)
-            lines.append(f"            stream_result = {result}\n")
-            continue
-        lines.append(
-            "            response_content_type = "
-            'response.headers.get("Content-Type", "")\n'
-        )
-        lines.append(
-            "            response_content_type = "
-            'response_content_type.split(";", 1)[0].strip().lower()\n'
-        )
-        for content_index, content in enumerate(contents):
-            keyword = "if" if content_index == 0 else "elif"
-            normalized = string_literal(_normalized_media_type(content.media_type))
-            lines.append(
-                f"            {keyword} response_content_type == {normalized}:\n"
-            )
-            if content.kind == "binary":
-                expression = "BinaryStream(response, response_content_type)"
-                result = _response_result(
-                    response,
-                    expression,
-                    " " * 16,
-                    result_type=stream_result_name(response),
-                )
-                lines.append(f"                stream_result = {result}\n")
-            else:
-                lines.append("                await response.aread()\n")
-                result = _response_result(
-                    response, _response_expression(content), " " * 16
-                )
-                lines.append(f"                stream_result = {result}\n")
-        lines.append("            else:\n")
-        lines.append(
-            "                raise ValueError("
-            'f"unsupported response Content-Type: {response_content_type}")\n'
-        )
-    lines.append("        else:\n")
-    lines.append("            await response.aread()\n")
-    errors = _render_response_handling(
-        tuple(response for response in responses if not response.success)
-    )
-    lines.extend(
-        f"    {line}" if line.strip() else line
-        for line in errors.splitlines(keepends=True)
-    )
-    lines.append(
-        "            raise ApiError("
-        "response.status_code, response.text, response=response)\n"
-    )
-    return "".join(lines)
-
-
 def _normalized_media_type(media_type: str) -> str:
     return media_type.split(";", 1)[0].strip().lower()
 
 
 def _parameter_default(parameter: Parameter) -> str:
+    if parameter.required:
+        return ""
     if parameter.default is not NO_DEFAULT:
         return f" = {parameter.default_source or repr(parameter.default)}"
-    return "" if parameter.required else " = None"
+    return " = None"
 
 
 def _render_path(operation: Operation) -> str:
@@ -637,36 +583,12 @@ def _render_body_variant(body: Body, indent: str) -> list[str]:
             f'{indent}if body_arguments["json"] is None:\n',
             f'{indent}    body_arguments = {{"content": b"null"}}\n',
         ]
-    elif body.kind in {"form", "multipart"}:
+    elif body.kind == "form":
         lines = [
-            f"{indent}body_data = TypeAdapter({body.annotation}).dump_python(\n",
-            f'{indent}    body, mode="python", by_alias=True, exclude_none=True\n',
+            f'{indent}body_arguments["content"] = serialize_form_body(\n',
+            f"{indent}    body, {body.annotation}, {dict(body.form_encodings)!r}\n",
             f"{indent})\n",
         ]
-        if body.kind == "form":
-            lines = [
-                f'{indent}body_arguments["content"] = serialize_form_body(\n',
-                f"{indent}    body, {body.annotation}, {dict(body.form_encodings)!r}\n",
-                f"{indent})\n",
-            ]
-        else:
-            lines.extend(
-                [
-                    f"{indent}files = {{}}\n",
-                    f"{indent}form_data = dict(body_data)\n",
-                ]
-            )
-            for name in body.binary_fields:
-                literal = string_literal(name)
-                lines.extend(
-                    [
-                        f"{indent}if {literal} in form_data:\n",
-                        f"{indent}    files[{literal}] = form_data.pop({literal})\n",
-                    ]
-                )
-            lines.append(
-                f"{indent}body_arguments.update(data=form_data, files=files)\n"
-            )
     else:
         value = "binary_content(body)" if body.kind == "binary" else "body"
         lines = [f'{indent}body_arguments["content"] = {value}\n']
@@ -692,8 +614,6 @@ def _render_required_body(body: Body) -> list[str]:
             f"{_INDENT}    body, {body.annotation}, {dict(body.form_encodings)!r}\n",
             f"{_INDENT})\n",
         ]
-    if body.kind == "multipart":
-        return _render_multipart_body(body, _INDENT)
     return []
 
 
@@ -709,6 +629,25 @@ def _render_multipart_body(body: Body, indent: str) -> list[str]:
     lines = [
         f"{indent}files: list[tuple[str, FilePart]] = []\n",
     ]
+    required = [field for field in body.multipart_fields if field.required]
+    if not body.required and required:
+        lines.append(f"{indent}if any((\n")
+        lines.extend(
+            f"{indent}    {field.name} is not None,\n"
+            for field in body.multipart_fields
+        )
+        lines.append(f"{indent})):\n")
+        for field in required:
+            absent = f"not {field.name}" if field.is_array else f"{field.name} is None"
+            message = string_literal(
+                f"missing required multipart field {field.wire_name!r}"
+            )
+            lines.extend(
+                [
+                    f"{indent}    if {absent}:\n",
+                    f"{indent}        raise ValueError({message})\n",
+                ]
+            )
     for field in body.multipart_fields:
         field_indent = indent
         if not (body.required and field.required):
@@ -780,12 +719,12 @@ def _render_request_arguments(operation: Operation) -> list[str]:
     bodies = _operation_bodies(operation)
     if bodies:
         body = bodies[0]
-        if len(bodies) > 1 or not body.required or body.kind == "json":
+        if body.kind == "multipart":
+            arguments.append("files=files" if body.required else "files=files or None")
+        elif len(bodies) > 1 or not body.required or body.kind == "json":
             arguments.append("**body_arguments")
         elif body.kind == "form":
             arguments.append("content=form_data")
-        elif body.kind == "multipart":
-            arguments.append("files=files")
         else:
             value = "binary_content(body)" if body.kind == "binary" else "body"
             arguments.append(f"content={value}")
@@ -793,33 +732,138 @@ def _render_request_arguments(operation: Operation) -> list[str]:
     return arguments
 
 
-def _render_response_handling(responses: Sequence[Response]) -> str:
-    lines: list[str] = []
-    for response in responses:
-        lines.append(f"        {_response_condition(response.status)}:\n")
-        contents = _response_contents(response)
-        if len(contents) <= 1:
-            expression = _response_expression(contents[0]) if contents else "None"
-            result = _response_result(response, expression, " " * 12)
-            if response.success:
-                lines.append(f"            return {result}\n")
-                continue
-            lines.append(f"            detail = {result}\n")
+def _render_response_handling(
+    responses: Sequence[Response], *, streaming: bool = False
+) -> str:
+    lines = ["        stream_result: Any\n"] if streaming else []
+    for index, response in enumerate(responses):
+        if response.status == "DEFAULT" and index:
+            condition = "else"
         else:
-            lines.extend(_render_content_response(contents))
-            result = _response_result(response, "detail", " " * 12)
-            if response.success:
-                lines.append(f"            return {result}\n")
-                continue
-        if not response.success:
-            lines.append(
-                _wrap(
-                    "raise ApiError(response.status_code, response.text, "
-                    "detail, response)",
-                    " " * 12,
+            condition = _response_condition(response.status)
+            if index:
+                condition = "el" + condition
+        lines.append(f"        {condition}:\n")
+        if response.status == "DEFAULT" and response.success:
+            lines.append("            if 200 <= response.status_code < 300:\n")
+            lines.extend(
+                _render_response_branch(
+                    response, " " * 16, streaming=streaming, success=True
                 )
             )
+            lines.append("            else:\n")
+            lines.extend(
+                _render_response_branch(
+                    response, " " * 16, streaming=streaming, success=False
+                )
+            )
+        else:
+            lines.extend(
+                _render_response_branch(
+                    response, " " * 12, streaming=streaming, success=response.success
+                )
+            )
+    if not responses or responses[-1].status != "DEFAULT":
+        indent = " " * 12 if responses else " " * 8
+        if responses:
+            lines.append("        else:\n")
+        if streaming:
+            lines.append(f"{indent}await response.aread()\n")
+        lines.append(
+            _wrap(
+                "raise ApiError(response.status_code, response.text, "
+                "response=response)",
+                indent,
+            )
+        )
     return "".join(lines)
+
+
+def _render_response_branch(
+    response: Response, indent: str, *, streaming: bool, success: bool
+) -> list[str]:
+    lines: list[str] = []
+    if streaming and not success:
+        lines.append(f"{indent}await response.aread()\n")
+    contents = _response_contents(response)
+    if not contents:
+        lines.extend(
+            _render_response_action(
+                response, "None", indent, streaming=streaming, success=success
+            )
+        )
+        return lines
+    media_types = tuple(
+        _normalized_media_type(content.media_type) for content in contents
+    )
+    match = f"match_response_media_type(response.headers, {media_types!r})"
+    if len(contents) > 1 or (streaming and success and contents[0].kind == "binary"):
+        match = f"response_content_type = {match}"
+    lines.append(_wrap(match, indent))
+    for index, content in enumerate(contents):
+        branch_indent = indent
+        if len(contents) > 1:
+            if index == len(contents) - 1:
+                lines.append(f"{indent}else:\n")
+            else:
+                keyword = "elif" if index else "if"
+                lines.append(
+                    f"{indent}{keyword} response_content_type == "
+                    f"{media_types[index]!r}:\n"
+                )
+            branch_indent += "    "
+        stream = streaming and success and content.kind == "binary"
+        if streaming and success and not stream:
+            lines.append(f"{branch_indent}await response.aread()\n")
+        expression = (
+            "BinaryStream(response, response_content_type)"
+            if stream
+            else _response_expression(content)
+        )
+        lines.extend(
+            _render_response_action(
+                response,
+                expression,
+                branch_indent,
+                streaming=streaming,
+                success=success,
+                result_type=stream_result_name(response) if stream else None,
+            )
+        )
+    return lines
+
+
+def _render_response_action(
+    response: Response,
+    expression: str,
+    indent: str,
+    *,
+    streaming: bool,
+    success: bool,
+    result_type: str | None = None,
+) -> list[str]:
+    if success:
+        result = _response_result(response, expression, indent, result_type=result_type)
+        action = "stream_result = " if streaming else "return "
+        return [f"{indent}{action}{result}\n"]
+    if response.error_annotation is None:
+        status = "response.status_code"
+    else:
+        status = (
+            str(response.status)
+            if isinstance(response.status, int)
+            else "response.status_code"
+        )
+    nested = indent + "    "
+    result = _response_result(response, expression, nested)
+    return [
+        f"{indent}raise {response.error_annotation or 'ApiError'}(\n",
+        f"{nested}{status},\n",
+        f"{nested}response.text,\n",
+        f"{nested}{result},\n",
+        f"{nested}response,\n",
+        f"{indent})\n",
+    ]
 
 
 def _response_result(
@@ -831,62 +875,18 @@ def _response_result(
     lines = [f"{result_type or response.result_annotation}(", f"{nested}body={body},"]
     for header in response.headers:
         key = string_literal(header.wire_name)
-        if header.annotation == "str":
-            lines.append(f"{nested}{header.name}=response.headers.get({key}),")
-            continue
-        value = f"response.headers[{key}]"
-        if header.is_array:
-            value += '.split(",")'
+        options = (", required=True" if header.required else "") + (
+            ", array=True" if header.is_array else ""
+        )
         lines.extend(
             [
-                f"{nested}{header.name}=(",
-                f"{nested}    TypeAdapter({header.annotation}).validate_python(",
-                f"{nested}        {value}",
-                f"{nested}    )",
-                f"{nested}    if {key} in response.headers",
-                f"{nested}    else None",
+                f"{nested}{header.name}=read_response_header(",
+                f"{nested}    response.headers, {key}, {header.annotation}{options},",
                 f"{nested}),",
             ]
         )
     lines.append(f"{indent})")
     return "\n".join(lines)
-
-
-def _render_content_response(contents: Sequence[ResponseContent]) -> list[str]:
-    lines = [
-        (
-            "            response_content_type = "
-            'response.headers.get("Content-Type", "")\n'
-        ),
-        (
-            "            response_content_type = "
-            'response_content_type.split(";", 1)[0].lower()\n'
-        ),
-    ]
-    for index, content in enumerate(contents):
-        keyword = "if" if index == 0 else "elif"
-        normalized = _normalized_media_type(content.media_type)
-        lines.extend(
-            [
-                (
-                    f"            {keyword} response_content_type == "
-                    f"{string_literal(normalized)}:\n"
-                ),
-                f"                detail = {_response_expression(content)}\n",
-            ]
-        )
-    lines.extend(
-        [
-            "            else:\n",
-            "                raise ValueError(\n",
-            (
-                '                    f"unsupported response Content-Type: '
-                '{response_content_type}"\n'
-            ),
-            "                )\n",
-        ]
-    )
-    return lines
 
 
 def _response_condition(status: int | str) -> str:
@@ -914,8 +914,6 @@ def _response_contents(response: Response) -> tuple[ResponseContent, ...]:
 
 
 def _response_expression(response: ResponseContent) -> str:
-    if response.annotation == "None":
-        return "None"
     if response.kind == "binary":
         return "response.content"
     if response.kind == "text":

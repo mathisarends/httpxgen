@@ -6,13 +6,11 @@
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from email.message import Message
+from io import TextIOBase
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
-from preview.shared.errors import ClientError, TransportError
-
-if TYPE_CHECKING:
-    from preview.shared.models import HttpResponse
+from pydantic import TypeAdapter
 
 type BinaryContent = bytes | Iterable[bytes] | AsyncIterable[bytes]
 type FilePart = tuple[
@@ -34,8 +32,28 @@ def binary_content(value: BinaryContent) -> bytes | AsyncIterable[bytes]:
     return chunks()
 
 
+class HttpResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def content(self) -> bytes: ...
+
+    def json(self) -> Any: ...
+
+    def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]: ...
+
+    async def aread(self) -> bytes: ...
+
+
 class AsyncResponseContextManager(Protocol):
-    async def __aenter__(self) -> "HttpResponse": ...
+    async def __aenter__(self) -> HttpResponse: ...
 
     async def __aexit__(
         self, exc_type: type[BaseException] | None,
@@ -54,7 +72,7 @@ class AsyncHttpClient(Protocol):
         files: Sequence[tuple[str, FilePart]] | None = None,
         json: Any = None,
         timeout: float | None = None,
-    ) -> "HttpResponse": ...
+    ) -> HttpResponse: ...
 
     def stream(
         self, method: str, url: str, *,
@@ -83,6 +101,11 @@ type UploadInput = UploadFile | bytes | BinaryIO
 
 
 def upload_file_part(value: UploadInput, *, content_type: str | None = None) -> FilePart:
+    content = value.content if isinstance(value, UploadFile) else value
+    if not isinstance(content, bytes) and (
+        isinstance(content, TextIOBase) or not callable(getattr(content, "read", None))
+    ):
+        raise TypeError("multipart file content must be bytes or a binary file")
     if isinstance(value, UploadFile):
         return (value.filename, value.content, value.content_type or content_type,
                 value.headers or {})
@@ -95,7 +118,7 @@ def upload_file_part(value: UploadInput, *, content_type: str | None = None) -> 
 
 
 class BinaryStream:
-    def __init__(self, response: "HttpResponse", media_type: str | None) -> None:
+    def __init__(self, response: HttpResponse, media_type: str | None) -> None:
         self._response = response
         self.media_type = media_type
         self.headers = response.headers
@@ -103,6 +126,8 @@ class BinaryStream:
         self.filename = _filename(response.headers)
 
     async def iter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
+        from preview.shared.errors import ClientError, TransportError
+
         try:
             async for chunk in self._response.aiter_bytes(chunk_size=chunk_size):
                 yield chunk
@@ -120,6 +145,29 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return next(
         (value for key, value in headers.items() if key.lower() == lower_name), None
     )
+
+
+def match_response_media_type(headers: Mapping[str, str], expected: tuple[str, ...]) -> str:
+    value = _header(headers, "Content-Type")
+    if value is None and len(expected) == 1:
+        return expected[0]
+    if value is not None:
+        media_type = value.split(";", 1)[0].strip().lower()
+        if media_type in expected:
+            return media_type
+    raise ValueError(f"unsupported response Content-Type: {value!r}; expected {', '.join(expected)}")
+
+
+def read_response_header(
+    headers: Mapping[str, str], name: str, annotation: Any, *,
+    required: bool = False, array: bool = False,
+) -> Any:
+    value = _header(headers, name)
+    if value is None:
+        if required:
+            raise ValueError(f"missing required response header {name!r}")
+        return None
+    return TypeAdapter(annotation).validate_python(value.split(",") if array else value)
 
 
 def _content_length(headers: Mapping[str, str]) -> int | None:

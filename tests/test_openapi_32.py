@@ -189,6 +189,29 @@ def test_item_schema_request_bodies_fail_with_guidance():
         generate_client(spec, "mixed")
 
 
+@pytest.mark.parametrize("reusable", [False, True])
+@pytest.mark.parametrize("request_body", [False, True])
+def test_empty_item_schema_is_detected_and_can_be_filtered(reusable, request_body):
+    document = _mixed_document()
+    media = {"itemSchema": {}}
+    if reusable:
+        document["components"]["mediaTypes"] = {"Items": media}
+        media = {"$ref": "#/components/mediaTypes/Items"}
+    content = {"text/event-stream": media}
+    operation = {"operationId": "events", "tags": ["sse"]}
+    if request_body:
+        operation.update(requestBody={"content": content}, responses={"204": {}})
+    else:
+        operation["responses"] = {"200": {"content": content}}
+    document["paths"]["/events"] = {"post": operation}
+    spec = OpenAPISpec.model_validate(document)
+
+    with pytest.raises(GenerationError, match=r"POST /events.*itemSchema.*--tag"):
+        generate_client(spec, "mixed")
+    files = generate_workspace(spec, ["rest"], "mixed", schema_tags=["sse"])
+    assert "async def health(" in files["rest/client.py"]
+
+
 @pytest.mark.parametrize(
     ("path_item", "method"),
     [

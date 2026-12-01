@@ -23,7 +23,6 @@
 
         try:
 {{ response_handling | indent(4, true) }}
-            raise ApiError(response.status_code, response.text, response=response)
         except ClientError:
             raise
         except Exception as error:

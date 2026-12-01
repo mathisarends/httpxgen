@@ -35,6 +35,8 @@ from .transport import (
     FilePart,
     UploadFile,
     UploadInput,
+    match_response_media_type,
+    read_response_header,
     upload_file_part,
 )
 
@@ -57,6 +59,8 @@ __all__ = [
     "TransportError",
     "UploadFile",
     "UploadInput",
+    "match_response_media_type",
+    "read_response_header",
     "apply_security",
     "merge_headers",
     "set_header",
