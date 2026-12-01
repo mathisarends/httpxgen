@@ -188,7 +188,7 @@ imports stay short and stable.
 
 ### Generated client
 
-`operationId` becomes an idiomatic snake_case method, optional query parameters are only sent when set, and the response is validated into a model:
+`operationId` becomes an idiomatic snake_case method, and the response is validated into a model. Optional query parameters without a schema default are omitted when left unset. Optional query parameters with a schema default use and send that value when omitted by the caller. Here, `list_charges()` sends `?page_size=25` and `list_charges(page_size=50)` sends `?page_size=50`.
 
 `client.py` holds nothing but the imports and the client class — the serialization
 helpers live in `serialization.py`, the error type in `errors.py`:
