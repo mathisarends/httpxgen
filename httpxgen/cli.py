@@ -2,11 +2,7 @@ import argparse
 from pathlib import Path
 
 from httpxgen.generator import GenerationError
-from httpxgen.io import (
-    filter_operations_by_tags,
-    load_openapi,
-    write_client,
-)
+from httpxgen.io import load_openapi, write_client
 
 
 def main() -> int:
@@ -60,16 +56,6 @@ def main() -> int:
 
     try:
         spec = load_openapi(args.openapi)
-        if args.client_name and len(args.tags) > 1:
-            raise GenerationError(
-                "--client-name cannot be used with multi-tag generation"
-            )
-        if len(args.tags) <= 1:
-            spec = filter_operations_by_tags(
-                spec,
-                args.tags,
-                schema_tags=args.schema_tags,
-            )
         changed = write_client(
             spec=spec,
             package_dir=args.output,

@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from httpxgen.generator import GenerationError
+from httpxgen.openapi import OpenAPISpec
 from httpxgen.output import write_client
 from httpxgen.selection import filter_operations_by_tags
 
@@ -107,6 +108,46 @@ def test_workspace_exports_shared_support_types(tmp_path, generatable_spec):
         assert package.ClientError is errors.ClientError
     finally:
         _forget_generated_package(tmp_path, "api")
+
+
+def test_tag_selection_keeps_only_security_used_by_generated_operations(tmp_path):
+    spec = OpenAPISpec.model_validate(
+        {
+            "openapi": "3.1.0",
+            "security": [{"bearer": []}, {"key": []}, {}],
+            "components": {
+                "securitySchemes": {
+                    "bearer": {"type": "http", "scheme": "bearer"},
+                    "key": {"type": "apiKey", "in": "query", "name": "key"},
+                    "mtls": {"type": "mutualTLS"},
+                }
+            },
+            "paths": {
+                f"/{name}": {
+                    "get": {"operationId": name, "responses": {"204": {}}, **rest}
+                }
+                for name, rest in {
+                    "inherited": {"tags": ["public"]},
+                    "anonymous": {"tags": ["anonymous"], "security": []},
+                    "private": {"tags": ["private"], "security": [{"mtls": []}]},
+                }.items()
+            },
+        }
+    )
+    selected = filter_operations_by_tags(spec, ["public"], schema_tags=["private"])
+    assert set(selected.components.security_schemes) == {"bearer", "key"}
+    assert (
+        filter_operations_by_tags(spec, ["anonymous"]).components.security_schemes == {}
+    )
+    package_dir = tmp_path / "api"
+    write_client(spec=spec, package_dir=package_dir, tags=["public", "anonymous"])
+    source = (package_dir / "public/client.py").read_text(encoding="utf-8")
+    assert (
+        '[("bearer",), ("key",), ()]' in source
+        or "[('bearer',), ('key',), ()]" in source
+    )
+    with pytest.raises(GenerationError, match=r"unsupported security scheme 'mtls'"):
+        write_client(spec=spec, package_dir=package_dir, tags=["private"])
 
 
 def test_check_accepts_current_output(tmp_path, generatable_spec):
