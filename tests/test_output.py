@@ -159,6 +159,41 @@ def test_write_client_preserves_a_handwritten_package_init(
     assert package_init not in changed
 
 
+@pytest.mark.parametrize("name", [None, "outer.class", "outer..api", ""])
+@pytest.mark.parametrize("check", [False, True])
+def test_invalid_import_names_leave_no_output(tmp_path, generatable_spec, name, check):
+    package_dir = tmp_path / "my-api"
+    with pytest.raises(
+        GenerationError, match=r"invalid import package name.*--package"
+    ):
+        write_client(
+            spec=generatable_spec,
+            package_dir=package_dir,
+            package_name=name,
+            check=check,
+        )
+    assert not package_dir.exists()
+
+
+def test_legacy_generated_source_is_rewritten_but_unmanaged_bytes_are_preserved(
+    tmp_path, generatable_spec
+):
+    package_dir = tmp_path / "payments"
+    write_client(spec=generatable_spec, package_dir=package_dir)
+    generated = package_dir / "client.py"
+    generated.write_bytes(generated.read_bytes() + b"# caf\xe9\n")
+    asset = package_dir / "legacy.bin"
+    asset.write_bytes(b"\xe9\xff")
+
+    with pytest.raises(GenerationError, match=r"stale: .*client\.py"):
+        write_client(spec=generatable_spec, package_dir=package_dir, check=True)
+    assert write_client(spec=generatable_spec, package_dir=package_dir) == [generated]
+    assert (
+        write_client(spec=generatable_spec, package_dir=package_dir, check=True) == []
+    )
+    assert asset.read_bytes() == b"\xe9\xff"
+
+
 def _import_generated_package(parent, package_name):
     sys.path.insert(0, str(parent))
     return __import__(package_name)
