@@ -1,4 +1,5 @@
-from collections.abc import Collection, Mapping, Sequence
+import ast
+from collections.abc import Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any
 
@@ -399,7 +400,7 @@ def _render_component(
     schema: Mapping[str, Any],
     discriminator_enums_by_field: Mapping[tuple[str, str], _DiscriminatorEnum],
     schemas: Mapping[str, Any],
-    forward_names: Collection[str],
+    forward_names: Set[str],
 ) -> str:
     component_class_name = class_name(name)
     if "const" in schema:
@@ -529,7 +530,7 @@ def _render_field(
     schema: Mapping[str, Any],
     discriminator_enum: _DiscriminatorEnum | None = None,
     schemas: Mapping[str, Any] | None = None,
-    forward_names: Collection[str] = (),
+    forward_names: Set[str] = frozenset(),
 ) -> str:
     annotation = (
         _discriminator_annotation(schema, discriminator_enum)
@@ -592,8 +593,11 @@ def _render_field(
     return f"{field_name}: {annotation} = Field(\n        {arguments}\n    )"
 
 
-def _forward_annotation(annotation: str, forward_names: Collection[str]) -> str:
-    if used_names(annotation, tuple(forward_names)):
+def _forward_annotation(annotation: str, forward_names: Set[str]) -> str:
+    if forward_names and any(
+        isinstance(node, ast.Name) and node.id in forward_names
+        for node in ast.walk(ast.parse(annotation, mode="eval"))
+    ):
         return string_literal(annotation)
     return annotation
 

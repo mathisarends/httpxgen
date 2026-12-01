@@ -8,6 +8,8 @@ from httpxgen.openapi import OpenAPISpec
 from httpxgen.selection import filter_operations_by_tags
 
 _PRESERVE_IF_UNMANAGED = {"__init__.py", "py.typed"}
+_GENERATED_HEADER_BYTES = GENERATED_HEADER.encode("ascii")
+_GENERATED_HEADER_CRLF = _GENERATED_HEADER_BYTES.replace(b"\n", b"\r\n")
 
 
 def _is_preserved(relative: str) -> bool:
@@ -25,7 +27,7 @@ def write_client(
     http_client: HttpClientBackend = "protocol",
     check: bool = False,
 ) -> list[Path]:
-    name = package_name or package_dir.name
+    name = package_dir.name if package_name is None else package_name
     tags = tuple(dict.fromkeys(tags))
     if client_name is not None and len(tags) > 1:
         raise GenerationError(
@@ -63,7 +65,7 @@ def write_client(
     for relative, content in output.items():
         path = package_dir / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     for path in obsolete:
         path.unlink()
     return changed
@@ -73,7 +75,7 @@ def _changed_files(package_dir: Path, output: Mapping[str, str]) -> list[Path]:
     return [
         path
         for relative, content in output.items()
-        if not (path := package_dir / relative).exists() or path.read_text() != content
+        if not (path := package_dir / relative).exists() or not _matches(path, content)
     ]
 
 
@@ -87,7 +89,7 @@ def _managed_output(package_dir: Path, rendered: Mapping[str, str]) -> dict[str,
             raise GenerationError(
                 f"refusing to write through a linked output path: {path}"
             )
-        if not path.exists() or _is_generated(path) or path.read_text() == content:
+        if not path.exists() or _is_generated(path) or _matches(path, content):
             output[relative] = content
         elif not _is_preserved(relative):
             raise GenerationError(f"refusing to overwrite non-generated file: {path}")
@@ -96,8 +98,18 @@ def _managed_output(package_dir: Path, rendered: Mapping[str, str]) -> dict[str,
 
 def _is_generated(path: Path) -> bool:
     try:
-        return path.read_text().startswith(GENERATED_HEADER)
-    except (OSError, UnicodeError):
+        # The ASCII marker also identifies files generated under legacy locales.
+        with path.open("rb") as source:
+            prefix = source.read(len(_GENERATED_HEADER_CRLF))
+        return prefix.startswith((_GENERATED_HEADER_BYTES, _GENERATED_HEADER_CRLF))
+    except OSError:
+        return False
+
+
+def _matches(path: Path, content: str) -> bool:
+    try:
+        return path.read_text(encoding="utf-8") == content
+    except UnicodeError:
         return False
 
 

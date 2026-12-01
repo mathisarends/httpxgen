@@ -20,6 +20,7 @@ from httpxgen.generator.package import (
     render_client_package_init,
     render_package_init,
     render_workspace_init,
+    validate_import_name,
     validate_package_names,
     validate_workspace_names,
 )
@@ -49,6 +50,7 @@ def generate_client(
     http_client: HttpClientBackend = "protocol",
 ) -> dict[str, str]:
     """Render a single client package as {relative path: file content}."""
+    validate_import_name(package_name)
     _validate_http_client(http_client)
     spec = normalize_inline_schemas(spec)
     schemas = spec.components.schemas
@@ -91,6 +93,7 @@ def generate_workspace(
     http_client: HttpClientBackend = "protocol",
 ) -> dict[str, str]:
     """Render one client package per tag around a shared support package."""
+    validate_import_name(package_name)
     _validate_http_client(http_client)
     tags = tuple(dict.fromkeys(tags))
     spec = normalize_inline_schemas(

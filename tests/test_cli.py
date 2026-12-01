@@ -1,8 +1,11 @@
 import json
+import os
+import subprocess
 import sys
 
 import pytest
 
+import httpxgen
 from httpxgen.cli import main
 from httpxgen.generator import GenerationError
 from httpxgen.openapi import OpenAPISpec
@@ -149,3 +152,63 @@ def test_cli_and_python_share_tag_selection(tmp_path, monkeypatch, tags):
     assert exit_info.value.code == 1
     with pytest.raises(GenerationError, match="missing"):
         write_client(**(kwargs | {"tags": [*tags, "missing"]}), check=True)
+
+
+def test_invalid_output_name_reports_package_name_option(tmp_path, monkeypatch, capsys):
+    spec_path = tmp_path / "openapi.json"
+    spec_path.write_text('{"openapi":"3.1.0","paths":{}}', encoding="utf-8")
+    output = tmp_path / "my-api"
+    monkeypatch.setattr(
+        sys, "argv", ["httpxgen", str(spec_path), str(output), "--check"]
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 1
+    assert "'my-api'" in (error := capsys.readouterr().err)
+    assert "--package-name" in error
+    assert not output.exists()
+
+
+def test_utf8_dotted_package_round_trips_with_utf8_mode_disabled(tmp_path):
+    spec = tmp_path / "openapi.json"
+    spec.write_text(
+        '{"openapi":"3.1.0","paths":{},"components":{"schemas":{"Greeting":'
+        '{"type":"object","required":["caf\u00e9"],"properties":'
+        '{"caf\u00e9":{"const":"\U0001f642"}}}}}}',
+        encoding="utf-8",
+    )
+    package = tmp_path / "outer" / "api"
+    python = [sys.executable, "-X", "utf8=0"]
+    env = {**os.environ, "LC_ALL": "C", "PYTHONPATH": f"{httpxgen.__path__[0]}/.."}
+    command = [
+        *python,
+        "-m",
+        "httpxgen.cli",
+        str(spec),
+        str(package),
+        "--package-name",
+        "outer.api",
+    ]
+    subprocess.run(command, cwd=tmp_path, env=env, check=True, capture_output=True)
+    subprocess.run(
+        [
+            *python,
+            "-c",
+            "from outer.api import Greeting; "
+            "data = {'caf\\xe9': '\\U0001f642'}; "
+            "assert Greeting.model_validate(data).model_dump(by_alias=True) == data",
+        ],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    regenerated = subprocess.run(
+        command, cwd=tmp_path, env=env, check=True, capture_output=True
+    )
+    assert b"Generated 0 file(s)" in regenerated.stdout
+    subprocess.run(
+        [*command, "--check"], cwd=tmp_path, env=env, check=True, capture_output=True
+    )
