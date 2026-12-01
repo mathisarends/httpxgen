@@ -3,12 +3,13 @@
 # ============================================================================
 
 
-from collections.abc import AsyncIterator, Mapping
-from datetime import datetime
+from datetime import datetime as _datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from preview.shared.transport import HttpResponse as HttpResponse
 
 
 class HttpMethods(StrEnum):
@@ -20,26 +21,6 @@ class HttpMethods(StrEnum):
     HEAD = "HEAD"
     PATCH = "PATCH"
     TRACE = "TRACE"
-
-
-class HttpResponse(Protocol):
-    @property
-    def status_code(self) -> int: ...
-
-    @property
-    def headers(self) -> Mapping[str, str]: ...
-
-    @property
-    def text(self) -> str: ...
-
-    @property
-    def content(self) -> bytes: ...
-
-    def json(self) -> Any: ...
-
-    def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]: ...
-
-    async def aread(self) -> bytes: ...
 
 
 class ApiErrorModel(BaseModel):
@@ -54,7 +35,7 @@ class BaseEntity(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     id: str
-    created_at: datetime
+    created_at: _datetime
 
 
 class Money(BaseModel):

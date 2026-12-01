@@ -232,9 +232,9 @@ def test_render_client_returns_typed_response_headers():
     assert ") -> GetLimitsResult200:" in source
     assert "return GetLimitsResult200(" in source
     assert "body=Limits.model_validate(response.json())," in source
-    assert "request_id=(" in source
-    assert "TypeAdapter(UUID).validate_python(" in source
-    assert 'response.headers["X-Remaining"]' in source
+    assert "request_id=read_response_header(" in source
+    assert 'response.headers, "X-Request-ID", UUID,' in source
+    assert 'response.headers, "X-Remaining", int,' in source
 
 
 def test_render_serialization_renders_the_security_schemes():
