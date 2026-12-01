@@ -193,16 +193,21 @@ def recursive_schema_names(schemas: Mapping[str, Any]) -> set[str]:
 
 
 def is_object(schema: Mapping[str, Any]) -> bool:
-    return schema.get("type") == "object" or (
-        schema.get("type") is None
-        and any(
-            key in schema
-            for key in (
-                "properties",
-                "required",
-                "additionalProperties",
-                "minProperties",
-                "maxProperties",
+    raw_type = schema.get("type")
+    return (
+        raw_type == "object"
+        or (isinstance(raw_type, list) and set(raw_type) == {"object", "null"})
+        or (
+            raw_type is None
+            and any(
+                key in schema
+                for key in (
+                    "properties",
+                    "required",
+                    "additionalProperties",
+                    "minProperties",
+                    "maxProperties",
+                )
             )
         )
     )
