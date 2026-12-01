@@ -405,6 +405,7 @@ def test_response_references_and_status_precedence_after_tag_selection(tmp_path)
                 lambda client: client.fallback(),
                 lambda _: httpx.Response(500, json=9),
             )
+        assert type(error.value) is package.FallbackErrorDEFAULT
         assert error.value.detail == 9
 
 

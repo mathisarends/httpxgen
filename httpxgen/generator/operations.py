@@ -100,6 +100,7 @@ class Response:
     contents: tuple[ResponseContent, ...] = ()
     headers: tuple[ResponseHeader, ...] = ()
     result_annotation: str | None = None
+    error_annotation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -710,6 +711,11 @@ def _read_responses(
                     if headers
                     else None
                 ),
+                error_annotation=(
+                    f"{class_name(operation_name)}Error{status_text.upper()}"
+                    if not success or status == "DEFAULT"
+                    else None
+                ),
             )
         )
     if not any(response.success for response in responses):
@@ -770,11 +776,15 @@ def _header_identifier(value: str) -> str:
     return field_identifier(separated.lower())
 
 
-def response_model_names(operation: Operation) -> list[str]:
+def response_type_names(operation: Operation) -> list[str]:
     return [
         name
         for response in operation.responses
-        for name in (response.result_annotation, stream_result_name(response))
+        for name in (
+            response.result_annotation,
+            stream_result_name(response),
+            response.error_annotation,
+        )
         if name is not None
     ]
 
