@@ -66,6 +66,7 @@ def render_models(
     defined: Collection[str] | None = None,
     external: Sequence[tuple[str, Sequence[str]]] = (),
     transport_module: str = "transport",
+    errors_module: str = "errors",
     support_types: bool = True,
     response_operations: Sequence[Operation] | None = None,
     reexports: Collection[str] = (),
@@ -132,6 +133,12 @@ def render_models(
             for response in operation.responses
             if response.result_annotation is not None
         ),
+        *(
+            _render_api_error(response)
+            for operation in response_operations
+            for response in operation.responses
+            if response.error_annotation is not None
+        ),
     ]
     body = "\n\n\n".join(block for block in blocks if block)
     if not body:
@@ -148,7 +155,7 @@ def render_models(
     if "ByteValue" in body or "ByteValue" in operation_annotations:
         body = f"{_BYTE_VALUE}\n\n\n{body}"
     imports = _render_model_imports(
-        body, external, transport_module, support_types, reexports
+        body, external, transport_module, errors_module, support_types, reexports
     )
     return render_template(
         TemplateName.MODELS, imports=imports, body=body, support_types=support_types
@@ -212,6 +219,34 @@ def _render_response_model(response: Response) -> str:
     return block
 
 
+def _render_api_error(response: Response) -> str:
+    detail = response.result_annotation or response.annotation
+    exact = isinstance(response.status, int)
+    status_type = f"Literal[{response.status}]" if exact else "int"
+    lines = [f"class {response.error_annotation}(ApiError):"]
+    if exact:
+        lines.append(f"    status_code: {status_type}")
+    lines.extend(
+        [
+            f"    detail: {detail}",
+            "",
+            "    def __init__(",
+            "        self,",
+            f"        status_code: {status_type},",
+            "        raw_body: str,",
+            f"        detail: {detail},",
+            "        response: HttpResponse | None = None,",
+            "    ) -> None:",
+            "        super().__init__(status_code, raw_body, detail, response)",
+            "",
+            "    @property",
+            f"    def parsed_body(self) -> {detail}:",
+            "        return self.detail",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _render_query_field(parameter: Parameter) -> str:
     has_default = not parameter.required and parameter.default is not NO_DEFAULT
     default_source = (
@@ -236,6 +271,7 @@ def _render_model_imports(
     body: str,
     external: Sequence[tuple[str, Sequence[str]]] = (),
     transport_module: str = "transport",
+    errors_module: str = "errors",
     support_types: bool = True,
     reexports: Collection[str] = (),
 ) -> str:
@@ -282,6 +318,10 @@ def _render_model_imports(
         if used:
             lines.extend(["", *_render_import(f"from {module} import", used)])
     transport_names = ["HttpResponse as HttpResponse"] if support_types else []
+    if "(ApiError):" in body:
+        lines.extend(["", f"from {errors_module} import ApiError"])
+        if not support_types:
+            transport_names.append("HttpResponse")
     if "BinaryStream" in body:
         transport_names.append("BinaryStream")
     if transport_names:

@@ -5,18 +5,24 @@
 
 from .client import InvoicesClient
 from .models import (
+    CreateInvoiceError422,
     CreateInvoiceRequest,
+    GetInvoiceError404,
     Invoice,
     InvoiceLineItem,
     InvoicePage,
     InvoiceStatus,
+    SendInvoiceError409,
 )
 
 __all__ = [
+    "CreateInvoiceError422",
     "CreateInvoiceRequest",
+    "GetInvoiceError404",
     "Invoice",
     "InvoiceLineItem",
     "InvoicePage",
     "InvoiceStatus",
     "InvoicesClient",
+    "SendInvoiceError409",
 ]

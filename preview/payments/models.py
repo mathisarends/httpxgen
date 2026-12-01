@@ -20,7 +20,11 @@ from pydantic import (
     model_validator,
 )
 
-from preview.shared.models import BaseEntity, Money
+from preview.shared.models import ApiErrorModel, BaseEntity, Money
+
+from preview.shared.errors import ApiError
+
+from preview.shared import HttpResponse
 
 
 def _json_schema_numbers(value: Any) -> Any:
@@ -262,3 +266,39 @@ class CreateChargeResult201(BaseModel):
     body: Charge
     x_request_id: UUID | None = None
     x_rate_limit_remaining: int | None = None
+
+
+class CreateChargeError402(ApiError):
+    status_code: Literal[402]
+    detail: ChargeError
+
+    def __init__(
+        self,
+        status_code: Literal[402],
+        raw_body: str,
+        detail: ChargeError,
+        response: HttpResponse | None = None,
+    ) -> None:
+        super().__init__(status_code, raw_body, detail, response)
+
+    @property
+    def parsed_body(self) -> ChargeError:
+        return self.detail
+
+
+class GetCustomerError404(ApiError):
+    status_code: Literal[404]
+    detail: ApiErrorModel
+
+    def __init__(
+        self,
+        status_code: Literal[404],
+        raw_body: str,
+        detail: ApiErrorModel,
+        response: HttpResponse | None = None,
+    ) -> None:
+        super().__init__(status_code, raw_body, detail, response)
+
+    @property
+    def parsed_body(self) -> ApiErrorModel:
+        return self.detail

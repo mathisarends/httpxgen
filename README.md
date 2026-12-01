@@ -392,6 +392,10 @@ original `cause`, including failures during binary iteration.
 and `ApiError` exposes a parsed `detail` plus convenient `code` and `message`
 properties. `body` and `parsed_body` remain compatibility aliases for
 `raw_body` and `detail`.
+For documented error responses, the package exports a subclass of `ApiError`
+named after the operation and status, such as `GetCustomerError404`. Catch that
+subclass to access a statically typed `detail`. A default response uses the
+`ErrorDEFAULT` suffix, as in `GetInvoiceErrorDEFAULT`.
 When an error declares headers, `detail` retains its typed result wrapper and
 header fields; `code`/`message` read its typed payload. Arbitrary user payloads
 with a property named `body` are not unwrapped.
