@@ -52,6 +52,16 @@ _CLIENT_METHODS = {"__init__", "__new__", "aclose", "__aenter__", "__aexit__"}
 _LINE_LENGTH = 88
 
 
+def validate_import_name(name: str) -> None:
+    if not all(
+        part.isidentifier() and not keyword.iskeyword(part) for part in name.split(".")
+    ):
+        raise GenerationError(
+            f"invalid import package name {name!r}; use a dotted Python package name "
+            "with --package-name (package_name in the Python API)"
+        )
+
+
 def validate_package_names(
     schemas: Mapping[str, Any], operations: Sequence[Operation], client_name: str
 ) -> None:
