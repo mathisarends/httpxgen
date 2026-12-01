@@ -8,6 +8,7 @@ from httpxgen.generator.naming import (
     argument_identifier,
     class_name,
     enum_member,
+    field_identifier,
     identifier,
     optional_annotation,
     query_identifier,
@@ -85,6 +86,7 @@ class ResponseHeader:
     wire_name: str
     annotation: str
     is_array: bool = False
+    required: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,7 @@ class Response:
     contents: tuple[ResponseContent, ...] = ()
     headers: tuple[ResponseHeader, ...] = ()
     result_annotation: str | None = None
+    error_annotation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -637,13 +640,34 @@ def _read_responses(
     spec: OpenAPISpec,
 ) -> tuple[Response, ...]:
     responses: list[Response] = []
+    statuses: set[int | str] = set()
+    default_can_succeed = not any(key.upper() == "2XX" for key in values)
     for status_text, raw_response in values.items():
+        if re.fullmatch(r"[1-5][0-9]{2}", status_text):
+            status: int | str = int(status_text)
+        elif re.fullmatch(r"[1-5][xX]{2}|default", status_text):
+            status = status_text.upper()
+        else:
+            raise GenerationError(
+                f"{method.upper()} {path} has invalid response status {status_text!r}"
+            )
+        if status in statuses:
+            raise GenerationError(
+                f"{method.upper()} {path} has duplicate response status {status_text!r}"
+            )
+        statuses.add(status)
         response = raw_response
         if isinstance(response, Reference):
             response = APIResponse.model_validate(
-                _resolve_component(response.ref, "responses", spec.components.responses)
+                _resolve_component_chain(
+                    response.ref, "responses", spec.components.responses
+                )
             )
-        success = _is_success_status(status_text)
+        success = (
+            200 <= status < 300
+            if isinstance(status, int)
+            else status == "2XX" or (status == "DEFAULT" and default_can_succeed)
+        )
         _reject_sequential_media(
             response.content, f"{method.upper()} {path} response {status_text}"
         )
@@ -672,15 +696,6 @@ def _read_responses(
         else:
             contents = ()
             media_type, kind, annotation = None, "empty", "None"
-        status: int | str = (
-            int(status_text) if status_text.isdigit() else status_text.upper()
-        )
-        if not status_text.isdigit() and not re.fullmatch(
-            r"[1-5Xx]{3}|default", status_text
-        ):
-            raise GenerationError(
-                f"{method.upper()} {path} has invalid response status {status_text!r}"
-            )
         responses.append(
             Response(
                 status=status,
@@ -694,6 +709,11 @@ def _read_responses(
                 result_annotation=(
                     f"{class_name(operation_name)}Result{status_text.upper()}"
                     if headers
+                    else None
+                ),
+                error_annotation=(
+                    f"{class_name(operation_name)}Error{status_text.upper()}"
+                    if not success or status == "DEFAULT"
                     else None
                 ),
             )
@@ -714,14 +734,15 @@ def _read_response_headers(
         header = raw_header
         if isinstance(header, Reference):
             header = APIHeader.model_validate(
-                _resolve_component(header.ref, "headers", spec.components.headers)
+                _resolve_component_chain(header.ref, "headers", spec.components.headers)
             )
         if header.content:
             raise GenerationError(
                 f"{method.upper()} {path} response header {wire_name!r} uses "
                 "unsupported content encoding"
             )
-        if is_object(header.schema_):
+        shape = _schema_shape(header.schema_, spec.components.schemas)
+        if is_object(shape):
             raise GenerationError(
                 f"{method.upper()} {path} response header {wire_name!r} has an "
                 "unsupported object schema"
@@ -731,7 +752,8 @@ def _read_response_headers(
                 name=_header_identifier(wire_name),
                 wire_name=wire_name,
                 annotation=schema_type(header.schema_, spec.components.schemas),
-                is_array=_response_header_is_array(header.schema_, spec),
+                is_array=_response_header_is_array(shape),
+                required=header.required,
             )
         )
     names = [header.name for header in headers]
@@ -742,16 +764,7 @@ def _read_response_headers(
     return tuple(headers)
 
 
-def _response_header_is_array(schema: Mapping[str, Any], spec: OpenAPISpec) -> bool:
-    seen: set[str] = set()
-    while "$ref" in schema:
-        reference = schema["$ref"]
-        if reference in seen:
-            raise GenerationError(
-                f"cyclic response header schema reference: {reference}"
-            )
-        seen.add(reference)
-        schema = _resolve_component(reference, "schemas", spec.components.schemas)
+def _response_header_is_array(schema: Mapping[str, Any]) -> bool:
     raw_type = schema.get("type")
     return raw_type == "array" or (
         isinstance(raw_type, list) and set(raw_type) == {"array", "null"}
@@ -760,14 +773,18 @@ def _response_header_is_array(schema: Mapping[str, Any], spec: OpenAPISpec) -> b
 
 def _header_identifier(value: str) -> str:
     separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value)
-    return identifier(separated.lower())
+    return field_identifier(separated.lower())
 
 
-def response_model_names(operation: Operation) -> list[str]:
+def response_type_names(operation: Operation) -> list[str]:
     return [
         name
         for response in operation.responses
-        for name in (response.result_annotation, stream_result_name(response))
+        for name in (
+            response.result_annotation,
+            stream_result_name(response),
+            response.error_annotation,
+        )
         if name is not None
     ]
 
@@ -783,10 +800,6 @@ def stream_result_name(response: Response) -> str | None:
     ):
         return f"{response.result_annotation}Stream"
     return None
-
-
-def _is_success_status(value: str) -> bool:
-    return (value.isdigit() and 200 <= int(value) < 300) or value.upper() == "2XX"
 
 
 def _response_sort_key(response: Response) -> tuple[int, str]:
@@ -812,7 +825,9 @@ def _response_model(
 
 def _reject_sequential_media(content: Mapping[str, MediaType], context: str) -> None:
     streamed = sorted(
-        media_type for media_type, media in content.items() if media.item_schema
+        media_type
+        for media_type, media in content.items()
+        if media.item_schema is not None
     )
     if streamed:
         raise GenerationError(

@@ -349,6 +349,9 @@ buffered method remains available for small responses:
 For endpoints with mixed success representations, buffered methods return the
 declared bytes/model/text/None union. Streaming variants yield `BinaryStream`
 for binary content and the parsed value for JSON, text, or empty successes.
+For documented responses with a body, a supplied `Content-Type` must match one
+of the declared media types. When the header is absent, the client uses the
+declared media type if there is exactly one choice.
 
 Binary successes with declared headers return a typed result whose `body` is
 bytes and whose fields contain validated headers. Their streaming variants
@@ -389,6 +392,10 @@ original `cause`, including failures during binary iteration.
 and `ApiError` exposes a parsed `detail` plus convenient `code` and `message`
 properties. `body` and `parsed_body` remain compatibility aliases for
 `raw_body` and `detail`.
+For documented error responses, the package exports a subclass of `ApiError`
+named after the operation and status, such as `GetCustomerError404`. Catch that
+subclass to access a statically typed `detail`. A default response uses the
+`ErrorDEFAULT` suffix, as in `GetInvoiceErrorDEFAULT`.
 When an error declares headers, `detail` retains its typed result wrapper and
 header fields; `code`/`message` read its typed payload. Arbitrary user payloads
 with a property named `body` are not unwrapped.
@@ -625,6 +632,10 @@ nullable or union bases fail generation with an unsupported-composition error.
 Required object keys without declared property schemas retain presence checks
 and their additional-property validation, including inherited and directional
 models. Their values remain unconstrained when additional properties are allowed.
+
+Directional models omit known `readOnly` keys from requests and `writeOnly` keys
+from responses, including when input uses the generated Python field name.
+Unrelated extra properties follow the schema's usual extra-property policy.
 
 OpenAPI 3.2 documents are accepted with the same feature set as 3.1, plus
 reusable `components.mediaTypes` references. Streaming media types described

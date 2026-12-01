@@ -17,7 +17,7 @@
         self,
 {{ signature }}        *,
 {{ content_type_argument }}        timeout: float | None = None,
-    ) -> AsyncIterator[{{ stream_annotation }}]:
+    ) -> _AsyncIterator[{{ stream_annotation }}]:
         try:
 {{ assignments | indent(4, true) }}
         except ClientError:

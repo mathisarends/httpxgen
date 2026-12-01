@@ -4,11 +4,16 @@
 
 
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from preview.shared.models import BaseEntity, Money
+from preview.shared.models import ApiErrorModel, BaseEntity, Money
+
+from preview.shared.errors import ApiError
+
+from preview.shared import HttpResponse
 
 
 class InvoiceLineItem(BaseModel):
@@ -57,3 +62,57 @@ class ListInvoicesParams(BaseModel):
     status: InvoiceStatus | None = None
     cursor: str | None = None
     page_size: int = Field(25, ge=1, le=200)
+
+
+class CreateInvoiceError422(ApiError):
+    status_code: Literal[422]
+    detail: ApiErrorModel
+
+    def __init__(
+        self,
+        status_code: Literal[422],
+        raw_body: str,
+        detail: ApiErrorModel,
+        response: HttpResponse | None = None,
+    ) -> None:
+        super().__init__(status_code, raw_body, detail, response)
+
+    @property
+    def parsed_body(self) -> ApiErrorModel:
+        return self.detail
+
+
+class GetInvoiceError404(ApiError):
+    status_code: Literal[404]
+    detail: ApiErrorModel
+
+    def __init__(
+        self,
+        status_code: Literal[404],
+        raw_body: str,
+        detail: ApiErrorModel,
+        response: HttpResponse | None = None,
+    ) -> None:
+        super().__init__(status_code, raw_body, detail, response)
+
+    @property
+    def parsed_body(self) -> ApiErrorModel:
+        return self.detail
+
+
+class SendInvoiceError409(ApiError):
+    status_code: Literal[409]
+    detail: ApiErrorModel
+
+    def __init__(
+        self,
+        status_code: Literal[409],
+        raw_body: str,
+        detail: ApiErrorModel,
+        response: HttpResponse | None = None,
+    ) -> None:
+        super().__init__(status_code, raw_body, detail, response)
+
+    @property
+    def parsed_body(self) -> ApiErrorModel:
+        return self.detail

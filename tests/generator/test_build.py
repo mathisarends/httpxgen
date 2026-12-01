@@ -26,7 +26,11 @@ def test_generate_client_produces_a_complete_package(generatable_spec):
     assert "class PaymentsClient" in files["client.py"]
     assert "class PaymentMethodType(StrEnum)" in files["models.py"]
     assert "class HttpMethods(StrEnum):" in files["models.py"]
-    assert "class HttpResponse(Protocol):" in files["models.py"]
+    assert (
+        "from payments.transport import HttpResponse as HttpResponse"
+        in files["models.py"]
+    )
+    assert "class HttpResponse(Protocol):" in files["transport.py"]
     assert "method=HttpMethods.POST" in files["client.py"]
     assert files["py.typed"] == ""
 
@@ -322,8 +326,11 @@ def test_generate_workspace_shares_support_modules_between_tag_packages(
     }
     assert "class ApiError(ClientError):" in files["shared/errors.py"]
     assert "class HttpMethods(StrEnum):" in files["shared/models.py"]
-    assert "class HttpResponse(Protocol):" in files["shared/models.py"]
-    assert "class HttpResponse" not in files["shared/transport.py"]
+    assert (
+        "from api.shared.transport import HttpResponse as HttpResponse"
+        in files["shared/models.py"]
+    )
+    assert "class HttpResponse(Protocol):" in files["shared/transport.py"]
     for tag in ("payments", "invoices"):
         assert "class HttpMethods" not in files[f"{tag}/models.py"]
         assert "class HttpResponse" not in files[f"{tag}/models.py"]
@@ -447,7 +454,12 @@ def test_generate_workspace_allows_one_operation_shared_by_several_tags(
                                     "X-Request-Id": {"schema": {"type": "integer"}}
                                 },
                                 "content": {media_type: {"schema": schema}},
-                            }
+                            },
+                            "400": {
+                                "content": {
+                                    "application/json": {"schema": {"type": "integer"}}
+                                }
+                            },
                         },
                     }
                 }
@@ -468,6 +480,8 @@ def test_generate_workspace_allows_one_operation_shared_by_several_tags(
 
     def respond(request):
         assert request.url.path == "/a"
+        if request.headers.get("X-Return-Error"):
+            return httpx.Response(400, json=42)
         headers = {"Content-Type": media_type, "X-Request-Id": "42"}
         if binary:
             return httpx.Response(200, headers=headers, content=b"wire")
@@ -484,6 +498,13 @@ def test_generate_workspace_allows_one_operation_shared_by_several_tags(
                 assert tag_package.GetThingResult200 is package.GetThingResult200
                 assert result.body == (b"wire" if binary else "wire")
                 assert result.x_request_id == 42
+                failing = client_type(
+                    http, "https://example.test", headers={"X-Return-Error": "1"}
+                )
+                with pytest.raises(package.GetThingError400) as error:
+                    await failing.get_thing()
+                assert error.value.parsed_body == error.value.detail == 42
+                assert tag_package.GetThingError400 is package.GetThingError400
                 if binary:
                     async with client.stream_get_thing() as streamed:
                         assert type(streamed) is package.GetThingResult200Stream
