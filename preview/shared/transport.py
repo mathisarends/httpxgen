@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from email.message import Message
 from io import TextIOBase
 from types import TracebackType
-from typing import Any, BinaryIO, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, Self, runtime_checkable
 
 from pydantic import TypeAdapter
 
@@ -125,6 +125,14 @@ class BinaryStream:
         self.content_length = _content_length(response.headers)
         self.filename = _filename(response.headers)
 
+    @classmethod
+    def from_response(cls, response: HttpResponse, matched_media_type: str) -> Self:
+        value = _header(response.headers, "Content-Type")
+        media_type = (
+            _normalize_media_type(value) if value is not None else matched_media_type
+        )
+        return cls(response, media_type)
+
     async def iter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
         from preview.shared.errors import ClientError, TransportError
 
@@ -147,14 +155,24 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     )
 
 
+def _normalize_media_type(value: str) -> str:
+    return value.split(";", 1)[0].strip().lower()
+
+
 def match_response_media_type(headers: Mapping[str, str], expected: tuple[str, ...]) -> str:
+    """Return the most specific declared media type matching the response."""
     value = _header(headers, "Content-Type")
     if value is None and len(expected) == 1:
         return expected[0]
     if value is not None:
-        media_type = value.split(";", 1)[0].strip().lower()
+        media_type = _normalize_media_type(value)
         if media_type in expected:
             return media_type
+        primary, _, subtype = media_type.partition("/")
+        if primary and subtype and "/" not in subtype:
+            for candidate in (f"{primary}/*", "*/*"):
+                if candidate in expected:
+                    return candidate
     raise ValueError(f"unsupported response Content-Type: {value!r}; expected {', '.join(expected)}")
 
 
