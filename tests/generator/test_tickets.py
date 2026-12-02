@@ -505,6 +505,78 @@ def test_json_null_validates_payload_and_response_media(tmp_path, binary):
             assert result is None
 
 
+def test_single_response_media_range_accepts_concrete_content_type(tmp_path):
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {"200": {"content": {"text/*": {}}}},
+            }
+        }
+    }
+    with generated(tmp_path, paths) as package:
+        _, result = invoke(
+            package,
+            lambda client: client.run(),
+            lambda _: httpx.Response(200, text="ok"),
+        )
+        assert result == "ok"
+        with pytest.raises(package.ResponseValidationError, match="Content-Type"):
+            invoke(
+                package,
+                lambda client: client.run(),
+                lambda _: httpx.Response(200, json="ok"),
+            )
+
+
+@pytest.mark.parametrize(
+    ("media_type", "body", "expected"),
+    [
+        ("application/json", b"1", 1),
+        (" Text/Plain ; charset=utf-8 ", b"hello", "hello"),
+        ("image/png", b"image", b"image"),
+    ],
+)
+def test_response_media_ranges_prefer_more_specific_matches(
+    tmp_path, media_type, body, expected
+):
+    binary = {"schema": {"type": "string", "format": "binary"}}
+    paths = {
+        "/run": {
+            "get": {
+                "operationId": "run",
+                "responses": {
+                    "200": {
+                        "content": {
+                            "*/*": binary,
+                            "application/*": binary,
+                            "text/*": {},
+                            "application/json": {"schema": {"type": "integer"}},
+                        }
+                    }
+                },
+            }
+        }
+    }
+    with generated(tmp_path, paths) as package:
+
+        async def stream(client):
+            async with client.stream_run() as result:
+                if isinstance(result, package.BinaryStream):
+                    assert result.media_type == media_type
+                    return b"".join([chunk async for chunk in result.iter_bytes()])
+                return result
+
+        def respond(_):
+            return httpx.Response(
+                200, content=body, headers={"Content-Type": media_type}
+            )
+
+        for action in (lambda client: client.run(), stream):
+            _, result = invoke(package, action, respond)
+            assert result == expected
+
+
 def test_documented_error_media_retain_typed_required_headers(tmp_path):
     count = {"required": True, "schema": {"type": "integer"}}
     problem = {

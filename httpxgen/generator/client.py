@@ -816,7 +816,7 @@ def _render_response_branch(
         if streaming and success and not stream:
             lines.append(f"{branch_indent}await response.aread()\n")
         expression = (
-            "BinaryStream(response, response_content_type)"
+            "BinaryStream.from_response(response, response_content_type)"
             if stream
             else _response_expression(content)
         )
