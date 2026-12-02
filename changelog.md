@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-02
+
+### Migration from 0.4.0
+
+- Regenerate clients and update callers together. Required parameters stay required even when their schema defines a default. Parameters that would shadow generated locals or built-ins may have new Python argument names. Their wire names are preserved.
+- Documented responses with a body validate a supplied `Content-Type` against the declared types and ranges. If a server uses an undeclared type, update the API specification or correct the server header. A missing header falls back to the declared type when there is exactly one choice.
+- `write_client()` now applies tag selection itself, including a single `tags` entry and `schema_tags`, with the same behavior as the CLI. Invalid Python import paths and conflicting workspace tag names raise `GenerationError` before files are written.
+
+### Added
+
+- Generated packages export a typed `ApiError` subclass for each documented error response. Catch the operation-specific class to access the typed `detail`.
+
+### Fixed
+
+- Match response media types and ranges by specificity, including `text/*` and `*/*`. Binary streams expose the concrete response media type when the server supplies it.
+- Honor exact response status codes ahead of status ranges and `default`. Follow reusable response references and validate declared response headers consistently across buffered, streaming, and documented error responses.
+- Validate form payloads before transport and serialize optional multipart uploads consistently. Preserve explicit values and omissions in nested JSON payloads.
+- Preserve object constraints and nullability in generated models, handle recursive request and response schemas, and retain every discriminator alias for a mapped variant.
+- Reuse response types for operations shared by several tags and retain only the authentication schemes used by the selected operations.
+- Write generated Python as UTF-8, scale forward-reference checks with annotation length, and preserve type annotations for the generated transport protocols.
+- Verify the checked-in preview in CI and exercise a generated client from the installed wheel during the release build.
+
 ## 0.4.0 — 2026-11-03
 
 ### Migration from 0.3.0
